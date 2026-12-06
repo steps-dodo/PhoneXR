@@ -2,6 +2,8 @@ package dev.phonexr.lab;
 
 import android.Manifest;
 import android.content.pm.PackageManager;
+import android.content.Intent;
+import android.net.Uri;
 import android.graphics.Bitmap;
 import android.graphics.Matrix;
 import android.os.Bundle;
@@ -12,6 +14,7 @@ import android.view.WindowManager;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.LinearLayout;
+import android.widget.FrameLayout;
 import android.widget.Spinner;
 import android.widget.TextView;
 import androidx.activity.ComponentActivity;
@@ -20,6 +23,9 @@ import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.camera.core.CameraSelector;
 import androidx.camera.core.ImageAnalysis;
 import androidx.camera.core.ImageProxy;
+import androidx.camera.core.resolutionselector.AspectRatioStrategy;
+import androidx.camera.core.resolutionselector.ResolutionSelector;
+import androidx.camera.core.resolutionselector.ResolutionStrategy;
 import androidx.camera.lifecycle.ProcessCameraProvider;
 import androidx.core.content.ContextCompat;
 import com.google.mediapipe.framework.image.BitmapImageBuilder;
@@ -39,10 +45,53 @@ import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public final class MainActivity extends ComponentActivity {
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
-    private final AtomicBoolean displayPending = new AtomicBoolean(false);
+    private final ExecutorService cameraWorker = Executors.newSingleThreadExecutor();
+    private static final class CaptureRun {
+        final int token;
+        final AtomicBoolean previewPending = new AtomicBoolean(false);
+        final AtomicInteger cameraFrames = new AtomicInteger();
+        final AtomicInteger previewFrames = new AtomicInteger();
+        LatestFrameQueue<TrackingInput> trackingQueue;
+        volatile long startNs;
+        long nextCameraReportNs, lastCpuMs = android.os.Process.getElapsedCpuTime();
+        final boolean tracking;
+        final FrameMonitor uiFrames = new FrameMonitor();
+        RenderProbeView renderProbe;
+        SessionJournal journal;
+        CaptureRun(int token, boolean tracking) { this.token = token; this.tracking = tracking; }
+    }
+    private static final class TrackingInput {
+        final Bitmap bitmap;
+        final long capturedNs, preparedNs;
+        final int width, height, rotation;
+        TrackingInput(Bitmap bitmap, long capturedNs, long preparedNs, int width, int height, int rotation) {
+            this.bitmap = bitmap; this.capturedNs = capturedNs; this.preparedNs = preparedNs;
+            this.width = width; this.height = height; this.rotation = rotation;
+        }
+        void dispose() { if (!bitmap.isRecycled()) bitmap.recycle(); }
+    }
+    private CaptureRun currentRun;
+    private SessionJournal journal;
+    private Uri journalDirectory;
+    private TextView status;
+    private Button folderButton;
+    private boolean startAfterFolder;
+    private final ActivityResultLauncher<Uri> folderPicker = registerForActivityResult(
+            new ActivityResultContracts.OpenDocumentTree(), uri -> {
+                if (uri == null) { startAfterFolder = false; status.setText("Выбери папку журнала перед запуском теста."); return; }
+                try {
+                    getContentResolver().takePersistableUriPermission(uri,
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                    journalDirectory = uri;
+                    getPreferences(MODE_PRIVATE).edit().putString("journal_directory", uri.toString()).apply();
+                    status.setText("Папка журналов выбрана. Каждый запуск создаёт отдельный JSONL.");
+                    if (startAfterFolder) { startAfterFolder = false; startCapture(); }
+                } catch (Exception error) { startAfterFolder = false; status.setText("Не удалось сохранить доступ к папке: " + error.getMessage()); }
+            });
     private final ArrayList<JSONObject> samples = new ArrayList<>();
     private final ArrayList<Double> inferenceWindow = new ArrayList<>();
     private volatile int generation;
@@ -50,15 +99,16 @@ public final class MainActivity extends ComponentActivity {
     private ImageAnalysis analysis;
     private HandLandmarker landmarker; // Created, called and closed only on worker (also required for GPU).
     private HandView handView;
-    private TextView status;
-    private Spinner delegateChoice, resolutionChoice, handsChoice;
+    private FrameLayout previewContainer;
+    private Spinner delegateChoice, resolutionChoice, handsChoice, modeChoice;
     private Button startButton;
     private boolean running;
     private String pendingExport;
     private volatile String sessionSettings = "not_started";
     private long windowStartNs, sessionStartNs, lastTimestamp;
-    private double preparationSum, processingSum;
+    private double preparationSum, processingSum, queueWaitSum;
     private int framesWithHands;
+    private int framesWithTwoHands, detectedHandsSum;
     private final ActivityResultLauncher<String> permission = registerForActivityResult(
             new ActivityResultContracts.RequestPermission(), allowed -> {
                 if (allowed) startCapture(); else status.setText("Для отслеживания рук нужен доступ к камере.");
@@ -77,21 +127,27 @@ public final class MainActivity extends ComponentActivity {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        String savedDirectory = getPreferences(MODE_PRIVATE).getString("journal_directory", null);
+        if (savedDirectory != null) journalDirectory = Uri.parse(savedDirectory);
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(12, 12, 12, 12);
         TextView title = new TextView(this);
-        title.setText("PhoneXR Lab · руки и диагностика");
+        title.setText("PhoneXR Lab 0.2.0 · стенд производительности");
         title.setTextSize(20);
         root.addView(title);
         LinearLayout options = new LinearLayout(this);
         delegateChoice = spinner(new String[]{"CPU", "GPU"});
+        delegateChoice.setSelection(1);
         resolutionChoice = spinner(new String[]{"640 × 480", "1280 × 720"});
         handsChoice = spinner(new String[]{"2 руки", "1 рука"});
         options.addView(delegateChoice, new LinearLayout.LayoutParams(0, -2, 1));
         options.addView(resolutionChoice, new LinearLayout.LayoutParams(0, -2, 1.4f));
         options.addView(handsChoice, new LinearLayout.LayoutParams(0, -2, 1));
         root.addView(options);
+        modeChoice = spinner(new String[]{"Только камера", "Камера + руки", "Камера + XR (без рук)", "Руки + XR-нагрузка: лёгкая", "Руки + XR-нагрузка: высокая"});
+        modeChoice.setSelection(1);
+        root.addView(modeChoice);
         LinearLayout buttons = new LinearLayout(this);
         startButton = new Button(this);
         startButton.setText("Старт");
@@ -106,13 +162,19 @@ public final class MainActivity extends ComponentActivity {
         buttons.addView(startButton, new LinearLayout.LayoutParams(0, -2, 1));
         buttons.addView(reportButton, new LinearLayout.LayoutParams(0, -2, 1));
         root.addView(buttons);
+        folderButton = new Button(this);
+        folderButton.setText("Папка журналов");
+        folderButton.setOnClickListener(v -> folderPicker.launch(journalDirectory));
+        root.addView(folderButton);
         status = new TextView(this);
-        status.setText("Задняя камера · без зеркала. Начни с CPU и 640 × 480.\nЩипок: большой + указательный палец. Жёлтый = сработал.");
-        status.setMinLines(3);
+        status.setText("Видео и трекинг работают отдельно. GPU · 640 × 480.\nЩипок: большой + указательный палец. Жёлтый = сработал.");
+        status.setMinLines(5);
         status.setGravity(Gravity.CENTER_VERTICAL);
         root.addView(status);
         handView = new HandView(this);
-        root.addView(handView, new LinearLayout.LayoutParams(-1, 0, 1));
+        previewContainer = new FrameLayout(this);
+        previewContainer.addView(handView, new FrameLayout.LayoutParams(-1, -1));
+        root.addView(previewContainer, new LinearLayout.LayoutParams(-1, 0, 1));
         setContentView(root);
     }
 
@@ -126,11 +188,30 @@ public final class MainActivity extends ComponentActivity {
 
     private void startCapture() {
         if (running) return;
+        if (journalDirectory == null) {
+            startAfterFolder = true;
+            folderPicker.launch(null);
+            return;
+        }
         final int token = ++generation;
         final boolean gpu = delegateChoice.getSelectedItemPosition() == 1;
         final Size size = resolutionChoice.getSelectedItemPosition() == 0 ? new Size(640, 480) : new Size(1280, 720);
         final int hands = handsChoice.getSelectedItemPosition() == 0 ? 2 : 1;
-        sessionSettings = (gpu ? "GPU" : "CPU") + "; requested=" + size + "; max_hands=" + hands;
+        final int mode = modeChoice.getSelectedItemPosition();
+        sessionSettings = (gpu ? "GPU" : "CPU") + "; requested=" + size + "; max_hands=" + hands
+                + "; mode=" + new String[]{"camera_only", "tracking", "camera_xr_light", "tracking_xr_light", "tracking_xr_heavy"}[mode];
+        journal = new SessionJournal(getApplicationContext(), journalDirectory, sessionSettings, () -> {
+            try { return DeviceReport.collect(this); }
+            catch (Exception error) {
+                JSONObject fallback = new JSONObject();
+                try { fallback.put("error", error.toString()); } catch (Exception ignored) { }
+                return fallback;
+            }
+        }, message -> runOnUiThread(() -> {
+            if (token != generation) return;
+            stopCapture();
+            status.setText("Тест остановлен: журнал недоступен. Выбери папку заново.\n" + message);
+        }));
         synchronized (samples) { samples.clear(); }
         running = true;
         setControls(false);
@@ -140,34 +221,56 @@ public final class MainActivity extends ComponentActivity {
             if (token != generation) return;
             try {
                 closeModel();
+                if (mode == 1 || mode >= 3) {
                 BaseOptions base = BaseOptions.builder().setModelAssetPath("hand_landmarker.task")
                         .setDelegate(gpu ? Delegate.GPU : Delegate.CPU).build();
                 landmarker = HandLandmarker.createFromOptions(this, HandLandmarker.HandLandmarkerOptions.builder()
                         .setBaseOptions(base).setRunningMode(RunningMode.VIDEO).setNumHands(hands)
                         .setMinHandDetectionConfidence(0.5f).setMinHandPresenceConfidence(0.5f)
                         .setMinTrackingConfidence(0.5f).build());
+                }
                 inferenceWindow.clear();
                 framesWithHands = 0;
-                preparationSum = processingSum = 0;
+                framesWithTwoHands = detectedHandsSum = 0;
+                preparationSum = processingSum = queueWaitSum = 0;
                 lastTimestamp = 0;
                 sessionStartNs = windowStartNs = 0;
-                runOnUiThread(() -> { if (token == generation) bindCamera(token, size); });
+                runOnUiThread(() -> { if (token == generation) bindCamera(token, size, mode); });
             } catch (Exception e) { fail(token, e); }
         });
     }
 
     @SuppressWarnings("deprecation")
-    private void bindCamera(int token, Size size) {
+    private void bindCamera(int token, Size size, int mode) {
+        final CaptureRun run = new CaptureRun(token, mode == 1 || mode >= 3);
+        run.trackingQueue = new LatestFrameQueue<>(worker,
+                frame -> track(run, frame.bitmap, frame.capturedNs, frame.preparedNs,
+                        frame.width, frame.height, frame.rotation), TrackingInput::dispose);
+        currentRun = run;
+        run.journal = journal;
+        run.uiFrames.start();
+        if (mode >= 2) {
+            run.renderProbe = new RenderProbeView(this, mode == 4);
+            previewContainer.addView(run.renderProbe, new FrameLayout.LayoutParams(-1, -1));
+        }
         com.google.common.util.concurrent.ListenableFuture<ProcessCameraProvider> future = ProcessCameraProvider.getInstance(this);
         future.addListener(() -> {
             if (token != generation) return;
             try {
                 provider = future.get();
-                analysis = new ImageAnalysis.Builder().setTargetResolution(size)
+                // Benchmark the selected sensor-buffer size, independent of display rotation.
+                // Refuse an unavailable size instead of silently measuring a different workload.
+                ResolutionSelector resolution = new ResolutionSelector.Builder()
+                        .setAspectRatioStrategy(size.getWidth() * 3 == size.getHeight() * 4
+                                ? AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY
+                                : AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
+                        .setResolutionStrategy(new ResolutionStrategy(size, ResolutionStrategy.FALLBACK_RULE_NONE))
+                        .build();
+                analysis = new ImageAnalysis.Builder().setResolutionSelector(resolution)
                         .setTargetRotation(getWindowManager().getDefaultDisplay().getRotation())
                         .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
                         .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build();
-                analysis.setAnalyzer(worker, image -> analyze(token, image));
+                analysis.setAnalyzer(cameraWorker, image -> capture(run, image));
                 provider.unbindAll();
                 provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, analysis);
                 status.setText("Камера запущена. Покажи руки перед задней камерой.");
@@ -175,76 +278,148 @@ public final class MainActivity extends ComponentActivity {
         }, ContextCompat.getMainExecutor(this));
     }
 
-    private void analyze(int token, ImageProxy image) {
+    private void capture(CaptureRun run, ImageProxy image) {
         Bitmap raw = null, upright = null;
-        MPImage mp = null;
         try {
-            if (token != generation || landmarker == null) return;
+            if (run.token != generation) return;
             long start = SystemClock.elapsedRealtimeNanos();
-            if (sessionStartNs == 0) sessionStartNs = windowStartNs = start;
+            if (run.startNs == 0) { run.startNs = start; run.nextCameraReportNs = start + 1_000_000_000L; }
+            run.cameraFrames.incrementAndGet();
             int rawWidth = image.getWidth(), rawHeight = image.getHeight();
+            int rotation = image.getImageInfo().getRotationDegrees();
             raw = image.toBitmap();
             Matrix matrix = new Matrix();
-            matrix.postRotate(image.getImageInfo().getRotationDegrees());
+            matrix.postRotate(rotation);
             upright = Bitmap.createBitmap(raw, 0, 0, raw.getWidth(), raw.getHeight(), matrix, false);
-            mp = new BitmapImageBuilder(upright).build();
-            long before = SystemClock.elapsedRealtimeNanos();
-            long timestamp = Math.max(lastTimestamp + 1, SystemClock.uptimeMillis());
-            lastTimestamp = timestamp;
-            HandLandmarkerResult result = landmarker.detectForVideo(mp, timestamp);
-            long after = SystemClock.elapsedRealtimeNanos();
-            // Own a separate display bitmap; MPImage owns its input lifetime.
-            if (token == generation && displayPending.compareAndSet(false, true)) {
-                Bitmap display = upright.copy(Bitmap.Config.ARGB_8888, false);
-                if (display == null) { displayPending.set(false); throw new IllegalStateException("Не удалось скопировать кадр"); }
+
+            // Independent ownership; only the newest waiting frame is retained for inference.
+            // Keeping one pending frame avoids idle time when inference exceeds a camera period.
+            if (run.token == generation && run.tracking) {
+                Bitmap input = upright.copy(Bitmap.Config.ARGB_8888, false);
+                if (input == null) throw new IllegalStateException("Не удалось подготовить кадр трекинга");
+                run.trackingQueue.offer(new TrackingInput(input, start,
+                        SystemClock.elapsedRealtimeNanos(), rawWidth, rawHeight, rotation));
+            }
+            if (run.token == generation && run.previewPending.compareAndSet(false, true)) {
+                final Bitmap display = upright;
+                if (raw == upright) raw = null;
+                upright = null; // UI now owns this bitmap.
                 runOnUiThread(() -> {
                     try {
-                        if (token == generation) handView.show(display, result); else display.recycle();
-                    } finally { displayPending.set(false); }
+                        if (run.token == generation)
+                            handView.showFrame(display, run.previewFrames::incrementAndGet);
+                        else display.recycle();
+                    } finally { run.previewPending.set(false); }
                 });
             }
-            long end = SystemClock.elapsedRealtimeNanos();
-            if (token != generation) return;
-            inferenceWindow.add((after - before) / 1e6);
-            preparationSum += (before - start) / 1e6;
-            processingSum += (end - start) / 1e6;
-            if (!result.landmarks().isEmpty()) framesWithHands++;
-            if (end - windowStartNs >= 1_000_000_000L) recordWindow(token, rawWidth, rawHeight, end);
-        } catch (Exception e) { fail(token, e); }
+            if (!run.tracking && start >= run.nextCameraReportNs) {
+                run.nextCameraReportNs = start + 1_000_000_000L;
+                worker.execute(() -> {
+                    if (run.token != generation) return;
+                    try {
+                        if (sessionStartNs == 0) sessionStartNs = windowStartNs = run.startNs;
+                        recordWindow(run, rawWidth, rawHeight, rotation, start);
+                    } catch (Exception error) { fail(run.token, error); }
+                });
+            }
+        } catch (Exception e) { fail(run.token, e); }
         finally {
-            if (mp != null) mp.close();
             if (upright != null && !upright.isRecycled()) upright.recycle();
             if (raw != null && !raw.isRecycled()) raw.recycle();
             image.close();
         }
     }
 
-    private void recordWindow(int token, int width, int height, long end) throws Exception {
+    private void track(CaptureRun run, Bitmap input, long capturedNs, long preparedNs,
+                       int rawWidth, int rawHeight, int rotation) {
+        MPImage mp = null;
+        try {
+            if (run.token != generation || landmarker == null) return;
+            if (sessionStartNs == 0) sessionStartNs = windowStartNs = run.startNs;
+            final int uprightWidth = input.getWidth(), uprightHeight = input.getHeight();
+            mp = new BitmapImageBuilder(input).build();
+            long before = SystemClock.elapsedRealtimeNanos();
+            long timestamp = Math.max(lastTimestamp + 1, SystemClock.uptimeMillis());
+            lastTimestamp = timestamp;
+            HandLandmarkerResult result = landmarker.detectForVideo(mp, timestamp);
+            long after = SystemClock.elapsedRealtimeNanos();
+            if (run.token != generation) return;
+            runOnUiThread(() -> {
+                if (run.token == generation)
+                    handView.showTracking(result, capturedNs, uprightWidth, uprightHeight);
+            });
+            inferenceWindow.add((after - before) / 1e6);
+            preparationSum += (preparedNs - capturedNs) / 1e6;
+            queueWaitSum += (before - preparedNs) / 1e6;
+            processingSum += (after - capturedNs) / 1e6;
+            int detectedHands = result.landmarks().size();
+            detectedHandsSum += detectedHands;
+            if (detectedHands > 0) framesWithHands++;
+            if (detectedHands > 1) framesWithTwoHands++;
+            if (after - windowStartNs >= 1_000_000_000L)
+                recordWindow(run, rawWidth, rawHeight, rotation, after);
+        } catch (Exception e) { fail(run.token, e); }
+        finally {
+            if (mp != null) mp.close();
+            if (!input.isRecycled()) input.recycle();
+        }
+    }
+
+    private void recordWindow(CaptureRun run, int width, int height, int rotationDegrees, long end) throws Exception {
+        int token = run.token;
         int count = inferenceWindow.size();
-        double fps = count * 1e9 / (end - windowStartNs);
+        double seconds = (end - windowStartNs) / 1e9;
+        double fps = count / seconds;
+        int cameraFrames = run.cameraFrames.getAndSet(0);
+        int previewFrames = run.previewFrames.getAndSet(0);
+        int skippedFrames = run.trackingQueue.takeDroppedCount();
         ArrayList<Double> sorted = new ArrayList<>(inferenceWindow);
         Collections.sort(sorted);
         double sum = 0;
         for (double value : sorted) sum += value;
-        double p95 = sorted.get(Math.max(0, (int)Math.ceil(count * 0.95) - 1));
+        double p95 = count == 0 ? 0 : sorted.get(Math.max(0, (int)Math.ceil(count * 0.95) - 1));
+        double denominator = Math.max(1, count);
+        long cpuNow = android.os.Process.getElapsedCpuTime();
+        double cpuMs = cpuNow - run.lastCpuMs;
+        run.lastCpuMs = cpuNow;
         JSONObject runtime = DeviceReport.runtime(this);
+        runtime.put("process_cpu_ms", cpuMs).put("process_cpu_percent_one_core", cpuMs/(seconds*10))
+                .put("logical_processors", Runtime.getRuntime().availableProcessors())
+                .put("display_refresh_hz", getWindowManager().getDefaultDisplay().getRefreshRate())
+                .put("process_pss_kib", android.os.Debug.getPss());
+        JSONObject render = run.renderProbe == null ? new JSONObject().put("enabled", false) : run.renderProbe.snapshot(seconds);
         JSONObject row = new JSONObject().put("elapsed_s", (end - sessionStartNs)/1e9)
                 .put("window_s", (end-windowStartNs)/1e9).put("analyzed_frames", count)
-                .put("analysis_fps", fps).put("inference_mean_ms", sum/count).put("inference_p95_ms", p95)
-                .put("preparation_mean_ms", preparationSum/count).put("processing_mean_ms", processingSum/count)
+                .put("analysis_fps", fps).put("inference_mean_ms", count == 0 ? JSONObject.NULL : sum/count)
+                .put("inference_p95_ms", count == 0 ? JSONObject.NULL : p95)
+                .put("preparation_mean_ms", count == 0 ? JSONObject.NULL : preparationSum/count)
+                .put("processing_mean_ms", count == 0 ? JSONObject.NULL : processingSum/count)
                 .put("frames_with_hands", framesWithHands).put("analysis_width", width).put("analysis_height", height)
+                .put("frames_with_two_hands", framesWithTwoHands).put("detected_hands_mean", count == 0 ? JSONObject.NULL : (double) detectedHandsSum/count)
+                .put("image_rotation_degrees", rotationDegrees)
+                .put("camera_delivered_frames", cameraFrames).put("camera_delivered_fps", cameraFrames / seconds)
+                .put("preview_drawn_frames", previewFrames).put("preview_drawn_fps", previewFrames / seconds)
+                .put("frames_skipped_for_tracking", skippedFrames)
+                .put("queue_wait_mean_ms", count == 0 ? JSONObject.NULL : queueWaitSum/count)
+                .put("ui", run.uiFrames.snapshot()).put("render_probe", render)
                 .put("runtime", runtime);
         synchronized (samples) {
             if (token != generation) return;
-            if (samples.size() == 3600) samples.remove(0);
+            if (samples.size() == 120) samples.remove(0);
             samples.add(row);
         }
-        String text = String.format(Locale.US, "Обработка: %.1f кадров/с · %d × %d\nМодель: %.1f мс; p95 %.1f мс\nБатарея: %s °C · thermal: %s",
-                fps, width, height, sum/count, p95, runtime.opt("battery_temperature_c"), runtime.opt("thermal_status"));
+        run.journal.append(new JSONObject().put("type", "sample").put("data", row));
+        String renderStatus = run.renderProbe == null ? "выкл." : render.isNull("error")
+                ? String.format(Locale.US, "%.1f кадр/с", render.optDouble("render_callback_fps")) : "ОШИБКА: " + render.optString("error");
+        String text = String.format(Locale.US, "Видео: %.1f · трекинг: %.1f кадров/с\n%d × %d · модель %.1f мс · XR: %s\nCPU процесса: %.0f%% ядра · PSS: %.0f МиБ\nБатарея: %s °C · thermal: %s\n%s",
+                previewFrames/seconds, fps, width, height, sum/denominator, renderStatus,
+                cpuMs/(seconds*10), runtime.optDouble("process_pss_kib")/1024,
+                runtime.opt("battery_temperature_c"), runtime.opt("thermal_status"), run.journal.status());
         runOnUiThread(() -> { if (token == generation) status.setText(text); });
         inferenceWindow.clear();
-        preparationSum = processingSum = 0;
+        preparationSum = processingSum = queueWaitSum = 0;
         framesWithHands = 0;
+        framesWithTwoHands = detectedHandsSum = 0;
         windowStartNs = end;
     }
 
@@ -252,13 +427,24 @@ public final class MainActivity extends ComponentActivity {
         delegateChoice.setEnabled(editable);
         resolutionChoice.setEnabled(editable);
         handsChoice.setEnabled(editable);
+        modeChoice.setEnabled(editable);
+        folderButton.setEnabled(editable);
         startButton.setText(editable ? "Старт" : "Стоп");
     }
     private void stopCapture() {
         generation++;
         running = false;
+        if (journal != null) journal.close("stop_or_background");
         if (analysis != null) analysis.clearAnalyzer();
         if (provider != null) provider.unbindAll();
+        if (currentRun != null) {
+            currentRun.trackingQueue.close();
+            currentRun.uiFrames.stop();
+            if (currentRun.renderProbe != null) {
+                currentRun.renderProbe.onPause();
+                previewContainer.removeView(currentRun.renderProbe);
+            }
+        }
         worker.execute(this::closeModel);
         setControls(true);
         handView.clear();
@@ -271,17 +457,20 @@ public final class MainActivity extends ComponentActivity {
         android.util.Log.e("PhoneXR", "Capture failure", error);
         runOnUiThread(() -> {
             if (token != generation) return;
+            try { if (journal != null) journal.append(new JSONObject().put("type", "error").put("message", error.toString())); }
+            catch (Exception ignored) { }
             stopCapture();
             status.setText("Ошибка: " + error.getMessage() + "\nПри ошибке GPU проверь запуск на CPU.");
         });
     }
     private void exportReport() {
         try {
-            JSONObject report = new JSONObject().put("schema", "phonexr-lab-0.1")
+            JSONObject report = new JSONObject().put("schema", "phonexr-lab-0.2.0")
                     .put("created_utc", java.time.Instant.now().toString()).put("settings", sessionSettings)
                     .put("device", DeviceReport.collect(this));
             synchronized (samples) { report.put("samples", new JSONArray(samples)); }
-            report.put("measurement_notes", "Analysis FPS is not sensor FPS or display FPS. Timings use local monotonic clocks, exclude camera acquisition and screen scanout, and are not motion-to-photon latency. Battery temperature is not SoC temperature. Only completed ~1s windows are exported; at most 3600 windows of the latest run. CPU bitmap conversion/copy and Canvas rendering are a diagnostic baseline, not a production VR renderer. No camera images or hand coordinates are stored.");
+            report.put("benchmark_notes", "Render probe is a synthetic two-viewport translucent GLES fragment workload (4/32 iterations per pixel), not a full XR runtime or representative game. No lens warp, head pose, SLAM, physics, textures or game assets. render_callback_fps counts callbacks before EGL swap, not physical presentation. cpu_render_submit_mean_ms is CPU API submission time, not GPU execution time. UI intervals are Choreographer callback intervals, not video FPS. CPU percent uses one logical core as 100%; it can exceed 100% and is not remaining GPU capacity. PSS does not guarantee inclusion of all GPU allocations. Compare only same display refresh, orientation, viewport dimensions, lighting, charging and mirroring state. Resource polling adds some measurement overhead.");
+            report.put("measurement_notes", "Preview and tracking run independently. camera_delivered_fps counts callbacks, preview_drawn_fps counts distinct video bitmaps drawn by View.onDraw (not physical display presentation), analysis_fps counts completed inference. Counter windows are approximate across threads. One running inference and one newest pending frame; superseded pending frames are discarded. preparation_mean_ms includes conversion, rotation and the inference copy for selected frames; processing_mean_ms is elapsed time from analyzer callback entry to result readiness including worker scheduling, not comparable to the old serial pipeline. Timings exclude sensor acquisition and screen scanout; not motion-to-photon latency. Overlays expire 250 ms after callback entry of their source frame. Battery temperature is not SoC temperature. Only completed ~1s windows, at most 120, of latest run are included in manual JSON export; the automatic JSONL journal receives all windows. No images or hand coordinates are stored.");
             pendingExport = report.toString(2);
             export.launch("PhoneXR-report-" + System.currentTimeMillis() + ".json");
         } catch (Exception e) { status.setText("Не удалось подготовить отчёт: " + e.getMessage()); }
@@ -291,6 +480,7 @@ public final class MainActivity extends ComponentActivity {
         super.onStop();
     }
     @Override protected void onDestroy() {
+        cameraWorker.shutdown();
         worker.shutdown();
         super.onDestroy();
     }
