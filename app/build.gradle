@@ -1,0 +1,45 @@
+plugins { id 'com.android.application' }
+
+android {
+    namespace 'dev.phonexr.lab'
+    compileSdk 35
+    defaultConfig {
+        applicationId 'dev.phonexr.lab'
+        minSdk 26
+        targetSdk 34
+        versionCode 1
+        versionName '0.1.0'
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    androidResources { noCompress += 'task' }
+}
+
+dependencies {
+    implementation 'androidx.activity:activity:1.9.3'
+    implementation 'androidx.camera:camera-camera2:1.4.1'
+    implementation 'androidx.camera:camera-lifecycle:1.4.1'
+    implementation 'com.google.mediapipe:tasks-vision:0.10.21'
+    testImplementation 'junit:junit:4.13.2'
+}
+
+def handModel = layout.projectDirectory.file('src/main/assets/hand_landmarker.task')
+tasks.register('downloadHandModel') {
+    outputs.file(handModel)
+    doLast {
+        def target = handModel.asFile
+        target.parentFile.mkdirs()
+        def temporary = new File(target.parentFile, target.name + '.part')
+        def connection = new URL('https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task').openConnection()
+        connection.connectTimeout = 30000
+        connection.readTimeout = 60000
+        try {
+            connection.inputStream.withCloseable { input -> temporary.withOutputStream { it << input } }
+            if (temporary.length() < 1000000) throw new GradleException('Downloaded model is unexpectedly small')
+            java.nio.file.Files.move(temporary.toPath(), target.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        } finally { temporary.delete() }
+    }
+}
+tasks.named('preBuild').configure { dependsOn 'downloadHandModel' }

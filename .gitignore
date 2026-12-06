@@ -1,0 +1,7 @@
+.gradle/
+.tools/
+.idea/
+local.properties
+**/build/
+app/src/main/assets/*.task
+*.iml
