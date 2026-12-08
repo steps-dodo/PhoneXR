@@ -17,6 +17,16 @@ import android.widget.LinearLayout;
 import android.widget.FrameLayout;
 import android.widget.Spinner;
 import android.widget.TextView;
+import android.widget.ScrollView;
+import android.widget.SeekBar;
+import android.widget.CheckBox;
+import android.app.AlertDialog;
+import android.view.View;
+import android.view.KeyEvent;
+import androidx.activity.OnBackPressedCallback;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
 import androidx.activity.ComponentActivity;
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
@@ -47,7 +57,15 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
-public final class MainActivity extends ComponentActivity {
+public class MainActivity extends ComponentActivity {
+    private boolean viewerScreen() { return this instanceof ViewerActivity; }
+    private LinearLayout rootLayout;
+    private ScrollView viewerControls;
+    private boolean viewerFullscreen;
+    private Button calibrationButton, fullscreenButton;
+    private ViewerGeometry.Profile viewerProfile = ViewerGeometry.Profile.defaults();
+    private OnBackPressedCallback viewerBack;
+    private boolean viewerExitKey;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final ExecutorService cameraWorker = Executors.newSingleThreadExecutor();
     private static final class CaptureRun {
@@ -87,7 +105,7 @@ public final class MainActivity extends ComponentActivity {
                     getContentResolver().takePersistableUriPermission(uri,
                             Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
                     journalDirectory = uri;
-                    getPreferences(MODE_PRIVATE).edit().putString("journal_directory", uri.toString()).apply();
+                    getSharedPreferences("phonexr", MODE_PRIVATE).edit().putString("journal_directory", uri.toString()).apply();
                     status.setText("Папка журналов выбрана. Каждый запуск создаёт отдельный JSONL.");
                     if (startAfterFolder) { startAfterFolder = false; startCapture(); }
                 } catch (Exception error) { startAfterFolder = false; status.setText("Не удалось сохранить доступ к папке: " + error.getMessage()); }
@@ -127,13 +145,15 @@ public final class MainActivity extends ComponentActivity {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
-        String savedDirectory = getPreferences(MODE_PRIVATE).getString("journal_directory", null);
+        String savedDirectory = getSharedPreferences("phonexr", MODE_PRIVATE).getString("journal_directory",
+                getSharedPreferences("MainActivity", MODE_PRIVATE).getString("journal_directory", null));
         if (savedDirectory != null) journalDirectory = Uri.parse(savedDirectory);
         LinearLayout root = new LinearLayout(this);
+        rootLayout = root;
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(12, 12, 12, 12);
         TextView title = new TextView(this);
-        title.setText("PhoneXR Lab 0.2.0 · стенд производительности");
+        title.setText("PhoneXR Lab 0.3.0 · стенд производительности");
         title.setTextSize(20);
         root.addView(title);
         LinearLayout options = new LinearLayout(this);
@@ -166,12 +186,63 @@ public final class MainActivity extends ComponentActivity {
         folderButton.setText("Папка журналов");
         folderButton.setOnClickListener(v -> folderPicker.launch(journalDirectory));
         root.addView(folderButton);
+        if (viewerScreen()) {
+            modeChoice.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item,
+                    new String[]{"VR BOX: камера", "VR BOX: камера + руки"}));
+            modeChoice.setSelection(0);
+            calibrationButton = new Button(this);
+            calibrationButton.setText("Настройка VR BOX");
+            calibrationButton.setOnClickListener(v -> showCalibration());
+            root.addView(calibrationButton);
+            fullscreenButton = new Button(this);
+            fullscreenButton.setText("Сетка / полный экран");
+            fullscreenButton.setOnClickListener(v -> setViewerFullscreen(true));
+            root.addView(fullscreenButton);
+        } else {
+            Button viewer = new Button(this);
+            viewer.setText("Открыть VR BOX");
+            viewer.setOnClickListener(v -> {
+                if (running) stopCapture();
+                startActivity(new Intent(this, ViewerActivity.class));
+            });
+            root.addView(viewer);
+        }
         status = new TextView(this);
         status.setText("Видео и трекинг работают отдельно. GPU · 640 × 480.\nЩипок: большой + указательный палец. Жёлтый = сработал.");
         status.setMinLines(5);
         status.setGravity(Gravity.CENTER_VERTICAL);
         root.addView(status);
+        if (viewerScreen()) {
+            title.setText("PhoneXR 0.3.0 · VR BOX");
+            status.setMinLines(2);
+            status.setText("Сначала проверь сетку. Касание или громкость −: выход. Один кадр для двух глаз; без трекинга головы.");
+            // Scroll controls in landscape without consuming the entire video area.
+            LinearLayout panel = new LinearLayout(this);
+            panel.setOrientation(LinearLayout.VERTICAL);
+            while (root.getChildCount() > 0) {
+                View child = root.getChildAt(0); root.removeViewAt(0); panel.addView(child);
+            }
+            viewerControls = new ScrollView(this);
+            viewerControls.addView(panel);
+            root.addView(viewerControls, new LinearLayout.LayoutParams(-1,
+                    (int)(160 * getResources().getDisplayMetrics().density)));
+        }
         handView = new HandView(this);
+        if (viewerScreen()) {
+            loadViewerProfile();
+            handView.setViewerProfile(viewerProfile);
+            handView.setOnClickListener(v -> {
+                if (viewerFullscreen) {
+                    if (running) stopCapture(); else setViewerFullscreen(false);
+                }
+            });
+            viewerBack = new OnBackPressedCallback(false) {
+                @Override public void handleOnBackPressed() {
+                    if (running) stopCapture(); else setViewerFullscreen(false);
+                }
+            };
+            getOnBackPressedDispatcher().addCallback(this, viewerBack);
+        }
         previewContainer = new FrameLayout(this);
         previewContainer.addView(handView, new FrameLayout.LayoutParams(-1, -1));
         root.addView(previewContainer, new LinearLayout.LayoutParams(-1, 0, 1));
@@ -186,6 +257,101 @@ public final class MainActivity extends ComponentActivity {
         return spinner;
     }
 
+    static boolean trackingMode(int mode) { return mode == 1 || mode == 3 || mode == 4 || mode == 6; }
+
+    private void loadViewerProfile() {
+        android.content.SharedPreferences prefs = getSharedPreferences("viewer_profile", MODE_PRIVATE);
+        viewerProfile = new ViewerGeometry.Profile(prefs.getFloat("zoom", 1), prefs.getFloat("separation", .5f),
+                prefs.getFloat("vertical", 0), prefs.getFloat("radial", 0), prefs.getBoolean("grid", false));
+    }
+
+    private void saveViewerProfile(ViewerGeometry.Profile profile) {
+        viewerProfile = profile;
+        getSharedPreferences("viewer_profile", MODE_PRIVATE).edit().putFloat("zoom", profile.zoom)
+                .putFloat("separation", profile.separation).putFloat("vertical", profile.vertical)
+                .putFloat("radial", profile.radial).putBoolean("grid", profile.grid).apply();
+        handView.setViewerProfile(profile);
+    }
+
+    private void showCalibration() {
+        if (running) return;
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL); form.setPadding(24, 8, 24, 8);
+        TextView note = new TextView(this);
+        note.setText("Экспериментальная настройка, не профиль Cardboard. Расстояние между центрами — доля ширины экрана, не IPD в мм. Касание / громкость − / Назад возвращает из полного экрана. При двоении или дискомфорте останови проверку.");
+        form.addView(note);
+        float[] values = {viewerProfile.zoom, viewerProfile.separation, viewerProfile.vertical, viewerProfile.radial};
+        addSlider(form, "Масштаб", values, 0, .5f, 1.5f);
+        addSlider(form, "Расстояние между центрами", values, 1, .32f, .68f);
+        addSlider(form, "Смещение вверх / вниз", values, 2, -.15f, .15f);
+        addSlider(form, "Радиальная коррекция (0 = выкл.)", values, 3, -.10f, .35f);
+        CheckBox grid = new CheckBox(this);
+        grid.setText("Сетка поверх камеры"); grid.setChecked(viewerProfile.grid); form.addView(grid);
+        ScrollView scroll = new ScrollView(this); scroll.addView(form);
+        new AlertDialog.Builder(this).setTitle("Настройка VR BOX").setView(scroll)
+                .setPositiveButton("Сохранить", (d, w) -> saveViewerProfile(
+                        new ViewerGeometry.Profile(values[0], values[1], values[2], values[3], grid.isChecked())))
+                .setNeutralButton("Сброс", (d, w) -> saveViewerProfile(ViewerGeometry.Profile.defaults()))
+                .setNegativeButton("Отмена", null).show();
+    }
+
+    private void addSlider(LinearLayout parent, String name, float[] values, int index, float min, float max) {
+        TextView label = new TextView(this);
+        label.setText(String.format(Locale.US, "%s: %.3f", name, values[index])); parent.addView(label);
+        SeekBar slider = new SeekBar(this); slider.setMax(200);
+        slider.setProgress(Math.round((values[index] - min) / (max - min) * 200));
+        slider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar s, int progress, boolean fromUser) {
+                if (!fromUser) return;
+                values[index] = min + (max - min) * progress / 200f;
+                label.setText(String.format(Locale.US, "%s: %.3f", name, values[index]));
+            }
+            @Override public void onStartTrackingTouch(SeekBar s) { }
+            @Override public void onStopTrackingTouch(SeekBar s) { }
+        });
+        parent.addView(slider);
+    }
+
+    private void setViewerFullscreen(boolean fullscreen) {
+        if (!viewerScreen()) return;
+        viewerFullscreen = fullscreen;
+        viewerBack.setEnabled(fullscreen);
+        viewerControls.setVisibility(fullscreen ? View.GONE : View.VISIBLE);
+        rootLayout.setPadding(fullscreen ? 0 : 12, fullscreen ? 0 : 12, fullscreen ? 0 : 12, fullscreen ? 0 : 12);
+        WindowCompat.setDecorFitsSystemWindows(getWindow(), !fullscreen);
+        WindowInsetsControllerCompat bars = WindowCompat.getInsetsController(getWindow(), rootLayout);
+        bars.setSystemBarsBehavior(WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+        if (fullscreen) {
+            bars.hide(WindowInsetsCompat.Type.systemBars());
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        } else {
+            bars.show(WindowInsetsCompat.Type.systemBars());
+            if (!running) getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 28) {
+            WindowManager.LayoutParams attrs = getWindow().getAttributes();
+            attrs.layoutInDisplayCutoutMode = fullscreen
+                    ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                    : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT;
+            getWindow().setAttributes(attrs);
+        }
+    }
+
+    @Override public boolean onKeyDown(int code, KeyEvent event) {
+        if (code == KeyEvent.KEYCODE_VOLUME_DOWN && viewerFullscreen) {
+            viewerExitKey = true;
+            if (running) stopCapture(); else setViewerFullscreen(false);
+            return true;
+        }
+        if (code == KeyEvent.KEYCODE_VOLUME_DOWN && viewerExitKey) return true;
+        return super.onKeyDown(code, event);
+    }
+
+    @Override public boolean onKeyUp(int code, KeyEvent event) {
+        if (code == KeyEvent.KEYCODE_VOLUME_DOWN && viewerExitKey) { viewerExitKey = false; return true; }
+        return super.onKeyUp(code, event);
+    }
+
     private void startCapture() {
         if (running) return;
         if (journalDirectory == null) {
@@ -197,9 +363,12 @@ public final class MainActivity extends ComponentActivity {
         final boolean gpu = delegateChoice.getSelectedItemPosition() == 1;
         final Size size = resolutionChoice.getSelectedItemPosition() == 0 ? new Size(640, 480) : new Size(1280, 720);
         final int hands = handsChoice.getSelectedItemPosition() == 0 ? 2 : 1;
-        final int mode = modeChoice.getSelectedItemPosition();
+        final int mode = viewerScreen() ? modeChoice.getSelectedItemPosition() + 5 : modeChoice.getSelectedItemPosition();
         sessionSettings = (gpu ? "GPU" : "CPU") + "; requested=" + size + "; max_hands=" + hands
-                + "; mode=" + new String[]{"camera_only", "tracking", "camera_xr_light", "tracking_xr_light", "tracking_xr_heavy"}[mode];
+                + "; mode=" + new String[]{"camera_only", "tracking", "camera_xr_light", "tracking_xr_light", "tracking_xr_heavy", "viewer_camera", "viewer_tracking"}[mode];
+        if (viewerScreen()) sessionSettings += String.format(Locale.US,
+                "; viewer_zoom=%.3f; center_separation_fraction=%.3f; vertical_fraction=%.3f; radial=%.3f; grid=%s; optics=experimental_not_cardboard_profile",
+                viewerProfile.zoom, viewerProfile.separation, viewerProfile.vertical, viewerProfile.radial, viewerProfile.grid);
         journal = new SessionJournal(getApplicationContext(), journalDirectory, sessionSettings, () -> {
             try { return DeviceReport.collect(this); }
             catch (Exception error) {
@@ -214,6 +383,7 @@ public final class MainActivity extends ComponentActivity {
         }));
         synchronized (samples) { samples.clear(); }
         running = true;
+        if (viewerScreen()) setViewerFullscreen(true);
         setControls(false);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         status.setText("Подготовка модели и камеры…");
@@ -221,7 +391,7 @@ public final class MainActivity extends ComponentActivity {
             if (token != generation) return;
             try {
                 closeModel();
-                if (mode == 1 || mode >= 3) {
+                if (trackingMode(mode)) {
                 BaseOptions base = BaseOptions.builder().setModelAssetPath("hand_landmarker.task")
                         .setDelegate(gpu ? Delegate.GPU : Delegate.CPU).build();
                 landmarker = HandLandmarker.createFromOptions(this, HandLandmarker.HandLandmarkerOptions.builder()
@@ -242,14 +412,14 @@ public final class MainActivity extends ComponentActivity {
 
     @SuppressWarnings("deprecation")
     private void bindCamera(int token, Size size, int mode) {
-        final CaptureRun run = new CaptureRun(token, mode == 1 || mode >= 3);
+        final CaptureRun run = new CaptureRun(token, trackingMode(mode));
         run.trackingQueue = new LatestFrameQueue<>(worker,
                 frame -> track(run, frame.bitmap, frame.capturedNs, frame.preparedNs,
                         frame.width, frame.height, frame.rotation), TrackingInput::dispose);
         currentRun = run;
         run.journal = journal;
         run.uiFrames.start();
-        if (mode >= 2) {
+        if (mode >= 2 && mode <= 4) {
             run.renderProbe = new RenderProbeView(this, mode == 4);
             previewContainer.addView(run.renderProbe, new FrameLayout.LayoutParams(-1, -1));
         }
@@ -402,6 +572,7 @@ public final class MainActivity extends ComponentActivity {
                 .put("frames_skipped_for_tracking", skippedFrames)
                 .put("queue_wait_mean_ms", count == 0 ? JSONObject.NULL : queueWaitSum/count)
                 .put("ui", run.uiFrames.snapshot()).put("render_probe", render)
+                .put("viewer", handView.viewerSnapshot())
                 .put("runtime", runtime);
         synchronized (samples) {
             if (token != generation) return;
@@ -429,11 +600,13 @@ public final class MainActivity extends ComponentActivity {
         handsChoice.setEnabled(editable);
         modeChoice.setEnabled(editable);
         folderButton.setEnabled(editable);
+        if (calibrationButton != null) calibrationButton.setEnabled(editable);
         startButton.setText(editable ? "Старт" : "Стоп");
     }
     private void stopCapture() {
         generation++;
         running = false;
+        if (viewerScreen()) setViewerFullscreen(false);
         if (journal != null) journal.close("stop_or_background");
         if (analysis != null) analysis.clearAnalyzer();
         if (provider != null) provider.unbindAll();
@@ -465,17 +638,23 @@ public final class MainActivity extends ComponentActivity {
     }
     private void exportReport() {
         try {
-            JSONObject report = new JSONObject().put("schema", "phonexr-lab-0.2.0")
+            JSONObject report = new JSONObject().put("schema", "phonexr-lab-0.3.0")
                     .put("created_utc", java.time.Instant.now().toString()).put("settings", sessionSettings)
                     .put("device", DeviceReport.collect(this));
             synchronized (samples) { report.put("samples", new JSONArray(samples)); }
-            report.put("benchmark_notes", "Render probe is a synthetic two-viewport translucent GLES fragment workload (4/32 iterations per pixel), not a full XR runtime or representative game. No lens warp, head pose, SLAM, physics, textures or game assets. render_callback_fps counts callbacks before EGL swap, not physical presentation. cpu_render_submit_mean_ms is CPU API submission time, not GPU execution time. UI intervals are Choreographer callback intervals, not video FPS. CPU percent uses one logical core as 100%; it can exceed 100% and is not remaining GPU capacity. PSS does not guarantee inclusion of all GPU allocations. Compare only same display refresh, orientation, viewport dimensions, lighting, charging and mirroring state. Resource polling adds some measurement overhead.");
+            report.put("benchmark_notes", "Render probe is a synthetic two-viewport translucent GLES fragment workload (4/32 iterations per pixel), not a full XR runtime or representative game. The synthetic probe has no lens warp, head pose, SLAM, physics, textures or game assets. Separate viewer modes duplicate a monocular camera frame and use an experimental radial bitmap mesh; they do not implement calibrated stereo passthrough or head tracking. Viewer profile is recorded in settings and actual viewport size in each sample. render_callback_fps counts callbacks before EGL swap, not physical presentation. cpu_render_submit_mean_ms is CPU API submission time, not GPU execution time. UI intervals are Choreographer callback intervals, not video FPS. CPU percent uses one logical core as 100%; it can exceed 100% and is not remaining GPU capacity. PSS does not guarantee inclusion of all GPU allocations. Compare only same display refresh, orientation, viewport dimensions, lighting, charging and mirroring state. Resource polling adds some measurement overhead.");
             report.put("measurement_notes", "Preview and tracking run independently. camera_delivered_fps counts callbacks, preview_drawn_fps counts distinct video bitmaps drawn by View.onDraw (not physical display presentation), analysis_fps counts completed inference. Counter windows are approximate across threads. One running inference and one newest pending frame; superseded pending frames are discarded. preparation_mean_ms includes conversion, rotation and the inference copy for selected frames; processing_mean_ms is elapsed time from analyzer callback entry to result readiness including worker scheduling, not comparable to the old serial pipeline. Timings exclude sensor acquisition and screen scanout; not motion-to-photon latency. Overlays expire 250 ms after callback entry of their source frame. Battery temperature is not SoC temperature. Only completed ~1s windows, at most 120, of latest run are included in manual JSON export; the automatic JSONL journal receives all windows. No images or hand coordinates are stored.");
             pendingExport = report.toString(2);
             export.launch("PhoneXR-report-" + System.currentTimeMillis() + ".json");
         } catch (Exception e) { status.setText("Не удалось подготовить отчёт: " + e.getMessage()); }
     }
+    @Override protected void onResume() {
+        super.onResume();
+        String directory = getSharedPreferences("phonexr", MODE_PRIVATE).getString("journal_directory", null);
+        if (!running && directory != null) journalDirectory = Uri.parse(directory);
+    }
     @Override protected void onStop() {
+        if (viewerFullscreen && !running) setViewerFullscreen(false);
         if (running) { stopCapture(); status.setText("Камера остановлена при сворачивании. Нажми Старт для нового замера."); }
         super.onStop();
     }

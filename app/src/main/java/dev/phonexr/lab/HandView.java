@@ -29,9 +29,30 @@ public final class HandView extends View {
     private int resultWidth, resultHeight;
     private Runnable countDraw;
     private boolean newFrame;
+    private ViewerGeometry.Profile viewerProfile;
+    private ViewerGeometry[] eyes;
+    private float[][] meshes;
+    private int meshWidth, meshHeight, sourceWidth, sourceHeight;
+    private volatile int drawnWidth, drawnHeight;
+    private volatile boolean showingCamera;
     private final Runnable expireTracking = () -> { clearTracking(); invalidate(); };
 
     public HandView(Context context) { super(context); setBackgroundColor(Color.BLACK); }
+
+    public void setViewerProfile(ViewerGeometry.Profile profile) {
+        viewerProfile = profile;
+        eyes = null;
+        invalidate();
+    }
+
+    public org.json.JSONObject viewerSnapshot() throws Exception {
+        if (viewerProfile == null) return new org.json.JSONObject().put("enabled", false);
+        return new org.json.JSONObject().put("enabled", viewerProfile != null)
+                .put("viewport_width", drawnWidth).put("viewport_height", drawnHeight)
+                .put("camera_visible", showingCamera)
+                .put("source", "same_monocular_frame_for_both_eyes")
+                .put("warp", "experimental_screen_space_radial_mesh");
+    }
 
     public void showFrame(Bitmap next, Runnable onVideoDraw) {
         Bitmap previous = bitmap;
@@ -105,6 +126,16 @@ public final class HandView extends View {
 
     @Override protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
+        drawnWidth = getWidth(); drawnHeight = getHeight();
+        showingCamera = bitmap != null;
+        if (viewerProfile != null) {
+            drawViewer(canvas);
+            if (bitmap != null && newFrame) {
+                newFrame = false;
+                if (countDraw != null) countDraw.run(); // One source frame, not two eye passes.
+            }
+            return;
+        }
         if (bitmap == null) return;
         float scale = Math.min((float)getWidth() / bitmap.getWidth(), (float)getHeight() / bitmap.getHeight());
         float w = bitmap.getWidth() * scale, h = bitmap.getHeight() * scale;
@@ -129,6 +160,69 @@ public final class HandView extends View {
             for (NormalizedLandmark point : points) canvas.drawCircle(left + point.x()*w, top + point.y()*h, 5, paint);
             NormalizedLandmark wrist = points.get(0);
             canvas.drawText(labels[i], left + wrist.x()*w, top + wrist.y()*h, paint);
+        }
+    }
+
+    private void drawViewer(Canvas canvas) {
+        if (getWidth() < 2 || getHeight() < 1) return;
+        // Offline calibration uses a fixed 4:3 source. Video adopts the actual upright aspect.
+        int sw = bitmap == null ? 640 : bitmap.getWidth(), sh = bitmap == null ? 480 : bitmap.getHeight();
+        if (eyes == null || meshWidth != getWidth() || meshHeight != getHeight() || sourceWidth != sw || sourceHeight != sh) {
+            meshWidth = getWidth(); meshHeight = getHeight(); sourceWidth = sw; sourceHeight = sh;
+            eyes = new ViewerGeometry[2]; meshes = new float[2][];
+            for (int eye = 0; eye < 2; eye++) {
+                eyes[eye] = new ViewerGeometry(meshWidth, meshHeight, sw, sh, eye, viewerProfile);
+                meshes[eye] = eyes[eye].mesh();
+            }
+        }
+        if (result != null && !trackingUsable()) clearTracking();
+        for (int eye = 0; eye < 2; eye++) {
+            int save = canvas.save();
+            canvas.clipRect(eye * meshWidth / 2f, 0, (eye + 1) * meshWidth / 2f, meshHeight);
+            ViewerGeometry g = eyes[eye];
+            paint.setColor(Color.WHITE);
+            if (bitmap != null) canvas.drawBitmapMesh(bitmap, ViewerGeometry.COLS, ViewerGeometry.ROWS,
+                    meshes[eye], 0, null, 0, paint);
+            if (bitmap == null || viewerProfile.grid) drawGrid(canvas, g);
+            if (result != null && bitmap != null) {
+                paint.setStrokeWidth(2 * getResources().getDisplayMetrics().density);
+                for (int i = 0; i < result.landmarks().size(); i++) {
+                    List<NormalizedLandmark> points = result.landmarks().get(i);
+                    paint.setColor(active[i] ? Color.YELLOW : Color.CYAN);
+                    for (int[] edge : EDGES) {
+                        NormalizedLandmark a = points.get(edge[0]), b = points.get(edge[1]);
+                        curvedLine(canvas, g, a.x(), a.y(), b.x(), b.y());
+                    }
+                    for (NormalizedLandmark p : points) canvas.drawCircle(g.x(p.x(), p.y()), g.y(p.x(), p.y()), 4, paint);
+                }
+            }
+            canvas.restoreToCount(save);
+        }
+        paint.setColor(Color.DKGRAY); paint.setStrokeWidth(1);
+        canvas.drawLine(meshWidth / 2f, 0, meshWidth / 2f, meshHeight, paint);
+    }
+
+    private void drawGrid(Canvas canvas, ViewerGeometry g) {
+        paint.setColor(Color.GRAY); paint.setStrokeWidth(1);
+        for (int i = 0; i <= 8; i++) {
+            float t = i / 8f;
+            curvedLine(canvas, g, t, 0, t, 1);
+            curvedLine(canvas, g, 0, t, 1, t);
+        }
+        paint.setColor(Color.GREEN); paint.setStrokeWidth(2);
+        curvedLine(canvas, g, .45f, .5f, .55f, .5f);
+        curvedLine(canvas, g, .5f, .45f, .5f, .55f);
+        paint.setStyle(Paint.Style.STROKE);
+        canvas.drawCircle(g.centerX, g.centerY, 8, paint);
+        paint.setStyle(Paint.Style.FILL);
+    }
+
+    private void curvedLine(Canvas canvas, ViewerGeometry g, float u0, float v0, float u1, float v1) {
+        float x = g.x(u0, v0), y = g.y(u0, v0);
+        for (int n = 1; n <= 16; n++) {
+            float t = n / 16f, u = u0 + (u1 - u0) * t, v = v0 + (v1 - v0) * t;
+            float nx = g.x(u, v), ny = g.y(u, v);
+            canvas.drawLine(x, y, nx, ny, paint); x = nx; y = ny;
         }
     }
 }
