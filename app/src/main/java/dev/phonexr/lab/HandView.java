@@ -5,6 +5,7 @@ import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.RectF;
 import android.view.View;
 import com.google.mediapipe.tasks.components.containers.NormalizedLandmark;
@@ -29,15 +30,34 @@ public final class HandView extends View {
     private int resultWidth, resultHeight;
     private Runnable countDraw;
     private boolean newFrame;
+    private boolean gpuPreview;
+    private int gpuWidth, gpuHeight;
     private ViewerGeometry.Profile viewerProfile;
     private ViewerGeometry[] eyes;
     private float[][] meshes;
+    private Path[] videoBounds;
     private int meshWidth, meshHeight, sourceWidth, sourceHeight;
     private volatile int drawnWidth, drawnHeight;
     private volatile boolean showingCamera;
     private final Runnable expireTracking = () -> { clearTracking(); invalidate(); };
 
     public HandView(Context context) { super(context); setBackgroundColor(Color.BLACK); }
+
+    public void setGpuPreview(boolean enabled) {
+        clear(); gpuPreview = enabled; gpuWidth = gpuHeight = 0;
+        setBackgroundColor(enabled ? Color.TRANSPARENT : Color.BLACK);
+        eyes = null; invalidate();
+    }
+
+    public void setGpuGeometry(int width, int height) {
+        if (!gpuPreview) return;
+        if (width != gpuWidth || height != gpuHeight) clearTracking();
+        gpuWidth = width; gpuHeight = height; eyes = null; invalidate();
+    }
+
+    private boolean hasVideo() { return gpuPreview ? gpuWidth > 0 && gpuHeight > 0 : bitmap != null; }
+    private int videoWidth() { return gpuPreview ? gpuWidth : bitmap.getWidth(); }
+    private int videoHeight() { return gpuPreview ? gpuHeight : bitmap.getHeight(); }
 
     public void setViewerProfile(ViewerGeometry.Profile profile) {
         viewerProfile = profile;
@@ -51,7 +71,8 @@ public final class HandView extends View {
                 .put("viewport_width", drawnWidth).put("viewport_height", drawnHeight)
                 .put("camera_visible", showingCamera)
                 .put("source", "same_monocular_frame_for_both_eyes")
-                .put("warp", "experimental_screen_space_radial_mesh");
+                .put("warp", "experimental_screen_space_radial_mesh")
+                .put("video_renderer", gpuPreview ? "external_oes" : "bitmap_canvas");
     }
 
     public void showFrame(Bitmap next, Runnable onVideoDraw) {
@@ -69,7 +90,7 @@ public final class HandView extends View {
         resultCapturedNs = capturedNs;
         resultWidth = width;
         resultHeight = height;
-        if (bitmap == null || !trackingUsable() || nextResult.landmarks().isEmpty()) {
+        if (!hasVideo() || !trackingUsable() || nextResult.landmarks().isEmpty()) {
             clearTracking();
             invalidate();
             return;
@@ -99,6 +120,9 @@ public final class HandView extends View {
     }
 
     private boolean trackingUsable() {
+        if (gpuPreview) return hasVideo() && CameraUv.sameAspect(resultWidth, resultHeight, gpuWidth, gpuHeight)
+                && TrackingValidity.usable(resultCapturedNs, android.os.SystemClock.elapsedRealtimeNanos(),
+                resultWidth, resultHeight, resultWidth, resultHeight);
         return bitmap != null && TrackingValidity.usable(resultCapturedNs,
                 android.os.SystemClock.elapsedRealtimeNanos(), resultWidth, resultHeight,
                 bitmap.getWidth(), bitmap.getHeight());
@@ -112,7 +136,7 @@ public final class HandView extends View {
     }
 
     private double distance(NormalizedLandmark a, NormalizedLandmark b) {
-        return Math.hypot((a.x() - b.x()) * bitmap.getWidth(), (a.y() - b.y()) * bitmap.getHeight());
+        return Math.hypot((a.x() - b.x()) * videoWidth(), (a.y() - b.y()) * videoHeight());
     }
 
     public void clear() {
@@ -127,7 +151,7 @@ public final class HandView extends View {
     @Override protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
         drawnWidth = getWidth(); drawnHeight = getHeight();
-        showingCamera = bitmap != null;
+        showingCamera = hasVideo();
         if (viewerProfile != null) {
             drawViewer(canvas);
             if (bitmap != null && newFrame) {
@@ -166,13 +190,14 @@ public final class HandView extends View {
     private void drawViewer(Canvas canvas) {
         if (getWidth() < 2 || getHeight() < 1) return;
         // Offline calibration uses a fixed 4:3 source. Video adopts the actual upright aspect.
-        int sw = bitmap == null ? 640 : bitmap.getWidth(), sh = bitmap == null ? 480 : bitmap.getHeight();
+        int sw = hasVideo() ? videoWidth() : 640, sh = hasVideo() ? videoHeight() : 480;
         if (eyes == null || meshWidth != getWidth() || meshHeight != getHeight() || sourceWidth != sw || sourceHeight != sh) {
             meshWidth = getWidth(); meshHeight = getHeight(); sourceWidth = sw; sourceHeight = sh;
-            eyes = new ViewerGeometry[2]; meshes = new float[2][];
+            eyes = new ViewerGeometry[2]; meshes = new float[2][]; videoBounds = new Path[2];
             for (int eye = 0; eye < 2; eye++) {
                 eyes[eye] = new ViewerGeometry(meshWidth, meshHeight, sw, sh, eye, viewerProfile);
                 meshes[eye] = eyes[eye].mesh();
+                videoBounds[eye] = meshBoundary(meshes[eye]);
             }
         }
         if (result != null && !trackingUsable()) clearTracking();
@@ -183,8 +208,11 @@ public final class HandView extends View {
             paint.setColor(Color.WHITE);
             if (bitmap != null) canvas.drawBitmapMesh(bitmap, ViewerGeometry.COLS, ViewerGeometry.ROWS,
                     meshes[eye], 0, null, 0, paint);
-            if (bitmap == null || viewerProfile.grid) drawGrid(canvas, g);
-            if (result != null && bitmap != null) {
+            if (!hasVideo() || viewerProfile.grid) drawGrid(canvas, g);
+            if (result != null && hasVideo()) {
+                // Landmarks may extend beyond the source image. Clip to the actual warped
+                // video boundary as well as the eye viewport; do not draw in black margins.
+                canvas.clipPath(videoBounds[eye]);
                 paint.setStrokeWidth(2 * getResources().getDisplayMetrics().density);
                 for (int i = 0; i < result.landmarks().size(); i++) {
                     List<NormalizedLandmark> points = result.landmarks().get(i);
@@ -200,6 +228,23 @@ public final class HandView extends View {
         }
         paint.setColor(Color.DKGRAY); paint.setStrokeWidth(1);
         canvas.drawLine(meshWidth / 2f, 0, meshWidth / 2f, meshHeight, paint);
+    }
+
+    private static Path meshBoundary(float[] vertices) {
+        Path path = new Path();
+        int cols = ViewerGeometry.COLS, rows = ViewerGeometry.ROWS;
+        path.moveTo(vertices[0], vertices[1]);
+        for (int col = 1; col <= cols; col++) boundaryPoint(path, vertices, col, 0);
+        for (int row = 1; row <= rows; row++) boundaryPoint(path, vertices, cols, row);
+        for (int col = cols - 1; col >= 0; col--) boundaryPoint(path, vertices, col, rows);
+        for (int row = rows - 1; row > 0; row--) boundaryPoint(path, vertices, 0, row);
+        path.close();
+        return path;
+    }
+
+    private static void boundaryPoint(Path path, float[] vertices, int col, int row) {
+        int index = (row * (ViewerGeometry.COLS + 1) + col) * 2;
+        path.lineTo(vertices[index], vertices[index + 1]);
     }
 
     private void drawGrid(Canvas canvas, ViewerGeometry g) {

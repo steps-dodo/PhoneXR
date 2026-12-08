@@ -54,7 +54,7 @@ public final class SessionJournal {
             OutputStream output = context.getContentResolver().openOutputStream(file, "w");
             if (output == null) throw new IllegalStateException("Папка недоступна для записи");
             try (BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(output, StandardCharsets.UTF_8), 16384)) {
-                writer.write(new JSONObject().put("type", "session_start").put("schema", "phonexr-journal-0.3.0")
+                writer.write(new JSONObject().put("type", "session_start").put("schema", "phonexr-journal-0.5.0")
                         .put("utc", java.time.Instant.now().toString()).put("settings", settings).put("device", device.get())
                         .put("notes", "Samples are about 1 Hz. Buffered flush about every 5 s; abrupt process loss may lose buffered tail. Render probe is synthetic, not full XR. CPU submission and UI callback timings are not GPU execution or physical presentation times. Full image and landmarks are not recorded.").toString());
                 writer.newLine(); writer.flush();

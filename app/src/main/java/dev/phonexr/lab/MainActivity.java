@@ -9,6 +9,8 @@ import android.graphics.Matrix;
 import android.os.Bundle;
 import android.os.SystemClock;
 import android.util.Size;
+import android.util.Rational;
+import android.graphics.Rect;
 import android.view.Gravity;
 import android.view.WindowManager;
 import android.widget.ArrayAdapter;
@@ -33,6 +35,11 @@ import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.camera.core.CameraSelector;
 import androidx.camera.core.ImageAnalysis;
 import androidx.camera.core.ImageProxy;
+import androidx.camera.core.Preview;
+import androidx.camera.core.UseCaseGroup;
+import androidx.camera.core.ViewPort;
+import androidx.camera.camera2.interop.Camera2Interop;
+import androidx.camera.camera2.interop.ExperimentalCamera2Interop;
 import androidx.camera.core.resolutionselector.AspectRatioStrategy;
 import androidx.camera.core.resolutionselector.ResolutionSelector;
 import androidx.camera.core.resolutionselector.ResolutionStrategy;
@@ -58,6 +65,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class MainActivity extends ComponentActivity {
+    private static final Size[] VIDEO_SIZES = {
+            new Size(640, 480), new Size(1280, 960), new Size(1280, 720), new Size(1920, 1080)
+    };
     private boolean viewerScreen() { return this instanceof ViewerActivity; }
     private LinearLayout rootLayout;
     private ScrollView viewerControls;
@@ -77,18 +87,35 @@ public class MainActivity extends ComponentActivity {
         volatile long startNs;
         long nextCameraReportNs, lastCpuMs = android.os.Process.getElapsedCpuTime();
         final boolean tracking;
+        final int trackingMaxEdge;
+        final boolean gpuVideo;
+        final Size videoSize;
+        GpuCameraView gpuView;
+        final AtomicBoolean reportingPending = new AtomicBoolean();
+        final CameraTelemetry cameraTelemetry = new CameraTelemetry();
+        final Object preparationLock = new Object();
+        int preparedFrames, inputCopies;
+        double conversionMs, inputMs;
+        volatile long imageTimestampNs;
+        int trackingWidth, trackingHeight, trackingSourceWidth, trackingSourceHeight;
         final FrameMonitor uiFrames = new FrameMonitor();
         RenderProbeView renderProbe;
         SessionJournal journal;
-        CaptureRun(int token, boolean tracking) { this.token = token; this.tracking = tracking; }
+        CaptureRun(int token, boolean tracking, int trackingMaxEdge, boolean gpuVideo, Size videoSize) {
+            this.token = token; this.tracking = tracking; this.trackingMaxEdge = trackingMaxEdge;
+            this.gpuVideo = gpuVideo; this.videoSize = videoSize;
+        }
     }
     private static final class TrackingInput {
         final Bitmap bitmap;
         final long capturedNs, preparedNs;
         final int width, height, rotation;
-        TrackingInput(Bitmap bitmap, long capturedNs, long preparedNs, int width, int height, int rotation) {
+        final TrackingFrameSize geometry;
+        TrackingInput(Bitmap bitmap, long capturedNs, long preparedNs, int width, int height, int rotation,
+                      TrackingFrameSize geometry) {
             this.bitmap = bitmap; this.capturedNs = capturedNs; this.preparedNs = preparedNs;
             this.width = width; this.height = height; this.rotation = rotation;
+            this.geometry = geometry;
         }
         void dispose() { if (!bitmap.isRecycled()) bitmap.recycle(); }
     }
@@ -115,10 +142,12 @@ public class MainActivity extends ComponentActivity {
     private volatile int generation;
     private ProcessCameraProvider provider;
     private ImageAnalysis analysis;
+    private Preview preview;
     private HandLandmarker landmarker; // Created, called and closed only on worker (also required for GPU).
     private HandView handView;
     private FrameLayout previewContainer;
-    private Spinner delegateChoice, resolutionChoice, handsChoice, modeChoice;
+    private Spinner delegateChoice, resolutionChoice, trackingSizeChoice, handsChoice, modeChoice;
+    private Spinner videoPathChoice;
     private Button startButton;
     private boolean running;
     private String pendingExport;
@@ -153,18 +182,21 @@ public class MainActivity extends ComponentActivity {
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(12, 12, 12, 12);
         TextView title = new TextView(this);
-        title.setText("PhoneXR Lab 0.3.0 · стенд производительности");
+        title.setText("PhoneXR Lab 0.5.0 · стенд производительности");
         title.setTextSize(20);
         root.addView(title);
         LinearLayout options = new LinearLayout(this);
         delegateChoice = spinner(new String[]{"CPU", "GPU"});
         delegateChoice.setSelection(1);
-        resolutionChoice = spinner(new String[]{"640 × 480", "1280 × 720"});
+        resolutionChoice = spinner(new String[]{"Видео 640 × 480", "Видео 1280 × 960", "Видео 1280 × 720", "Видео 1920 × 1080"});
         handsChoice = spinner(new String[]{"2 руки", "1 рука"});
         options.addView(delegateChoice, new LinearLayout.LayoutParams(0, -2, 1));
         options.addView(resolutionChoice, new LinearLayout.LayoutParams(0, -2, 1.4f));
         options.addView(handsChoice, new LinearLayout.LayoutParams(0, -2, 1));
         root.addView(options);
+        trackingSizeChoice = spinner(new String[]{"Распознавание: до 640 px по длинной стороне",
+                "Распознавание: исходный размер видео", "Распознавание: до 480 px по длинной стороне"});
+        root.addView(trackingSizeChoice);
         modeChoice = spinner(new String[]{"Только камера", "Камера + руки", "Камера + XR (без рук)", "Руки + XR-нагрузка: лёгкая", "Руки + XR-нагрузка: высокая"});
         modeChoice.setSelection(1);
         root.addView(modeChoice);
@@ -187,6 +219,8 @@ public class MainActivity extends ComponentActivity {
         folderButton.setOnClickListener(v -> folderPicker.launch(journalDirectory));
         root.addView(folderButton);
         if (viewerScreen()) {
+            videoPathChoice = spinner(new String[]{"Вывод видео: GPU (новый)", "Вывод видео: Bitmap (сравнение с 0.4)"});
+            root.addView(videoPathChoice);
             modeChoice.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item,
                     new String[]{"VR BOX: камера", "VR BOX: камера + руки"}));
             modeChoice.setSelection(0);
@@ -213,7 +247,7 @@ public class MainActivity extends ComponentActivity {
         status.setGravity(Gravity.CENTER_VERTICAL);
         root.addView(status);
         if (viewerScreen()) {
-            title.setText("PhoneXR 0.3.0 · VR BOX");
+            title.setText("PhoneXR 0.5.0 · VR BOX");
             status.setMinLines(2);
             status.setText("Сначала проверь сетку. Касание или громкость −: выход. Один кадр для двух глаз; без трекинга головы.");
             // Scroll controls in landscape without consuming the entire video area.
@@ -361,10 +395,14 @@ public class MainActivity extends ComponentActivity {
         }
         final int token = ++generation;
         final boolean gpu = delegateChoice.getSelectedItemPosition() == 1;
-        final Size size = resolutionChoice.getSelectedItemPosition() == 0 ? new Size(640, 480) : new Size(1280, 720);
+        final Size size = VIDEO_SIZES[resolutionChoice.getSelectedItemPosition()];
+        final int trackingMaxEdge = new int[]{640, 0, 480}[trackingSizeChoice.getSelectedItemPosition()];
+        final boolean gpuVideo = viewerScreen() && videoPathChoice.getSelectedItemPosition() == 0;
         final int hands = handsChoice.getSelectedItemPosition() == 0 ? 2 : 1;
         final int mode = viewerScreen() ? modeChoice.getSelectedItemPosition() + 5 : modeChoice.getSelectedItemPosition();
         sessionSettings = (gpu ? "GPU" : "CPU") + "; requested=" + size + "; max_hands=" + hands
+                + "; tracking_max_edge=" + trackingMaxEdge + "; video_pipeline="
+                + (gpuVideo ? "preview_oes_separate_analysis" : "shared_capture_full_frame_resize")
                 + "; mode=" + new String[]{"camera_only", "tracking", "camera_xr_light", "tracking_xr_light", "tracking_xr_heavy", "viewer_camera", "viewer_tracking"}[mode];
         if (viewerScreen()) sessionSettings += String.format(Locale.US,
                 "; viewer_zoom=%.3f; center_separation_fraction=%.3f; vertical_fraction=%.3f; radial=%.3f; grid=%s; optics=experimental_not_cardboard_profile",
@@ -405,17 +443,18 @@ public class MainActivity extends ComponentActivity {
                 preparationSum = processingSum = queueWaitSum = 0;
                 lastTimestamp = 0;
                 sessionStartNs = windowStartNs = 0;
-                runOnUiThread(() -> { if (token == generation) bindCamera(token, size, mode); });
+                runOnUiThread(() -> { if (token == generation) bindCamera(token, size, mode, trackingMaxEdge, gpuVideo); });
             } catch (Exception e) { fail(token, e); }
         });
     }
 
     @SuppressWarnings("deprecation")
-    private void bindCamera(int token, Size size, int mode) {
-        final CaptureRun run = new CaptureRun(token, trackingMode(mode));
+    @androidx.annotation.OptIn(markerClass = ExperimentalCamera2Interop.class)
+    private void bindCamera(int token, Size size, int mode, int trackingMaxEdge, boolean gpuVideo) {
+        final CaptureRun run = new CaptureRun(token, trackingMode(mode), trackingMaxEdge, gpuVideo, size);
         run.trackingQueue = new LatestFrameQueue<>(worker,
                 frame -> track(run, frame.bitmap, frame.capturedNs, frame.preparedNs,
-                        frame.width, frame.height, frame.rotation), TrackingInput::dispose);
+                        frame.width, frame.height, frame.rotation, frame.geometry), TrackingInput::dispose);
         currentRun = run;
         run.journal = journal;
         run.uiFrames.start();
@@ -428,6 +467,9 @@ public class MainActivity extends ComponentActivity {
             if (token != generation) return;
             try {
                 provider = future.get();
+                provider.unbindAll();
+                analysis = null; preview = null;
+                if (gpuVideo) { bindGpuCamera(run); return; }
                 // Benchmark the selected sensor-buffer size, independent of display rotation.
                 // Refuse an unavailable size instead of silently measuring a different workload.
                 ResolutionSelector resolution = new ResolutionSelector.Builder()
@@ -436,16 +478,82 @@ public class MainActivity extends ComponentActivity {
                                 : AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
                         .setResolutionStrategy(new ResolutionStrategy(size, ResolutionStrategy.FALLBACK_RULE_NONE))
                         .build();
-                analysis = new ImageAnalysis.Builder().setResolutionSelector(resolution)
+                ImageAnalysis.Builder builder = new ImageAnalysis.Builder().setResolutionSelector(resolution)
                         .setTargetRotation(getWindowManager().getDefaultDisplay().getRotation())
                         .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
-                        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build();
+                        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST);
+                new Camera2Interop.Extender<>(builder).setSessionCaptureCallback(run.cameraTelemetry);
+                analysis = builder.build();
                 analysis.setAnalyzer(cameraWorker, image -> capture(run, image));
                 provider.unbindAll();
                 provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, analysis);
                 status.setText("Камера запущена. Покажи руки перед задней камерой.");
             } catch (Exception e) { fail(token, e); }
         }, ContextCompat.getMainExecutor(this));
+    }
+
+    @SuppressWarnings("deprecation")
+    @androidx.annotation.OptIn(markerClass = ExperimentalCamera2Interop.class)
+    private void bindGpuCamera(CaptureRun run) {
+        int targetRotation = getWindowManager().getDefaultDisplay().getRotation();
+        androidx.camera.core.CameraInfo info = CameraSelector.DEFAULT_BACK_CAMERA
+                .filter(provider.getAvailableCameraInfos()).get(0);
+        handView.setGpuPreview(true);
+        run.gpuView = new GpuCameraView(this, viewerProfile, info.getSensorRotationDegrees(), () -> {
+            if (run.token != generation) return;
+            long now = SystemClock.elapsedRealtimeNanos();
+            if (!run.tracking && run.startNs == 0) {
+                run.startNs = now; run.nextCameraReportNs = now + 1_000_000_000L;
+            }
+            run.previewFrames.incrementAndGet();
+            // Preview-only runs still emit journals, with no ImageAnalysis stream or Bitmap conversion.
+            if (!run.tracking && now >= run.nextCameraReportNs
+                    && run.reportingPending.compareAndSet(false, true)) {
+                run.nextCameraReportNs = now + 1_000_000_000L;
+                worker.execute(() -> {
+                try {
+                    if (run.token != generation) return;
+                    if (sessionStartNs == 0) sessionStartNs = windowStartNs = run.startNs;
+                    if (now - windowStartNs >= 1_000_000_000L) recordWindow(run, 0, 0, 0, now);
+                } catch (Exception failure) { fail(run.token, failure); }
+                finally { run.reportingPending.set(false); }
+                });
+            }
+        }, geometry -> {
+            if (run.token == generation) handView.setGpuGeometry(geometry.getWidth(), geometry.getHeight());
+        }, failure -> fail(run.token, failure));
+        previewContainer.addView(run.gpuView, 0, new FrameLayout.LayoutParams(-1, -1));
+        Preview.Builder builder = new Preview.Builder().setTargetRotation(targetRotation)
+                .setResolutionSelector(resolution(run.videoSize, ResolutionStrategy.FALLBACK_RULE_NONE));
+        new Camera2Interop.Extender<>(builder).setSessionCaptureCallback(run.cameraTelemetry);
+        preview = builder.build();
+        preview.setSurfaceProvider(ContextCompat.getMainExecutor(this), run.gpuView);
+        // ViewPort applies the same sensor region to both streams. Honor each stream's crop and rotation.
+        int relativeRotation = info.getSensorRotationDegrees(targetRotation);
+        int vw = relativeRotation % 180 == 0 ? run.videoSize.getWidth() : run.videoSize.getHeight();
+        int vh = relativeRotation % 180 == 0 ? run.videoSize.getHeight() : run.videoSize.getWidth();
+        UseCaseGroup.Builder group = new UseCaseGroup.Builder().addUseCase(preview)
+                .setViewPort(new ViewPort.Builder(new Rational(vw, vh), targetRotation)
+                        .setScaleType(ViewPort.FILL_CENTER).build());
+        if (run.tracking) {
+            TrackingFrameSize requested = new TrackingFrameSize(run.videoSize.getWidth(), run.videoSize.getHeight(), run.trackingMaxEdge);
+            analysis = new ImageAnalysis.Builder().setTargetRotation(targetRotation)
+                    .setResolutionSelector(resolution(new Size(requested.width, requested.height),
+                            ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER))
+                    .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build();
+            analysis.setAnalyzer(cameraWorker, image -> capture(run, image)); group.addUseCase(analysis);
+        }
+        provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, group.build());
+        status.setText("GPU-видео запущено. Проверь ориентацию и совпадение точек с руками.");
+    }
+
+    private static ResolutionSelector resolution(Size size, int fallback) {
+        return new ResolutionSelector.Builder()
+                .setAspectRatioStrategy(size.getWidth() * 3 == size.getHeight() * 4
+                        ? AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY
+                        : AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
+                .setResolutionStrategy(new ResolutionStrategy(size, fallback)).build();
     }
 
     private void capture(CaptureRun run, ImageProxy image) {
@@ -457,20 +565,42 @@ public class MainActivity extends ComponentActivity {
             run.cameraFrames.incrementAndGet();
             int rawWidth = image.getWidth(), rawHeight = image.getHeight();
             int rotation = image.getImageInfo().getRotationDegrees();
+            run.imageTimestampNs = image.getImageInfo().getTimestamp();
             raw = image.toBitmap();
             Matrix matrix = new Matrix();
             matrix.postRotate(rotation);
-            upright = Bitmap.createBitmap(raw, 0, 0, raw.getWidth(), raw.getHeight(), matrix, false);
+            Rect crop = run.gpuVideo ? image.getCropRect() : new Rect(0, 0, rawWidth, rawHeight);
+            upright = Bitmap.createBitmap(raw, crop.left, crop.top, crop.width(), crop.height(), matrix, false);
+            long convertedNs = SystemClock.elapsedRealtimeNanos();
+            double inputPreparationMs = 0;
+            boolean inputPrepared = false;
 
             // Independent ownership; only the newest waiting frame is retained for inference.
             // Keeping one pending frame avoids idle time when inference exceeds a camera period.
             if (run.token == generation && run.tracking) {
-                Bitmap input = upright.copy(Bitmap.Config.ARGB_8888, false);
+                TrackingFrameSize geometry = new TrackingFrameSize(upright.getWidth(), upright.getHeight(), run.trackingMaxEdge);
+                // Bitmap video and tracker require separate ownership. GPU video owns no Bitmap,
+                // so its analysis image can transfer directly to the tracker when no resize is needed.
+                Bitmap input = geometry.needsResize()
+                        ? Bitmap.createScaledBitmap(upright, geometry.width, geometry.height, true)
+                        : run.gpuVideo ? upright : upright.copy(Bitmap.Config.ARGB_8888, false);
                 if (input == null) throw new IllegalStateException("Не удалось подготовить кадр трекинга");
+                if (input == upright && run.gpuVideo) {
+                    if (raw == upright) raw = null;
+                    upright = null; // Only the tracker owns this bitmap; video uses its own GPU stream.
+                }
+                long preparedNs = SystemClock.elapsedRealtimeNanos();
+                inputPreparationMs = (preparedNs - convertedNs) / 1e6;
+                inputPrepared = true;
                 run.trackingQueue.offer(new TrackingInput(input, start,
-                        SystemClock.elapsedRealtimeNanos(), rawWidth, rawHeight, rotation));
+                        preparedNs, rawWidth, rawHeight, rotation, geometry));
             }
-            if (run.token == generation && run.previewPending.compareAndSet(false, true)) {
+            synchronized (run.preparationLock) {
+                run.preparedFrames++;
+                run.conversionMs += (convertedNs - start) / 1e6;
+                if (inputPrepared) { run.inputCopies++; run.inputMs += inputPreparationMs; }
+            }
+            if (!run.gpuVideo && run.token == generation && run.previewPending.compareAndSet(false, true)) {
                 final Bitmap display = upright;
                 if (raw == upright) raw = null;
                 upright = null; // UI now owns this bitmap.
@@ -501,12 +631,13 @@ public class MainActivity extends ComponentActivity {
     }
 
     private void track(CaptureRun run, Bitmap input, long capturedNs, long preparedNs,
-                       int rawWidth, int rawHeight, int rotation) {
+                       int rawWidth, int rawHeight, int rotation, TrackingFrameSize geometry) {
         MPImage mp = null;
         try {
             if (run.token != generation || landmarker == null) return;
             if (sessionStartNs == 0) sessionStartNs = windowStartNs = run.startNs;
-            final int uprightWidth = input.getWidth(), uprightHeight = input.getHeight();
+            run.trackingWidth = input.getWidth(); run.trackingHeight = input.getHeight();
+            run.trackingSourceWidth = geometry.sourceWidth; run.trackingSourceHeight = geometry.sourceHeight;
             mp = new BitmapImageBuilder(input).build();
             long before = SystemClock.elapsedRealtimeNanos();
             long timestamp = Math.max(lastTimestamp + 1, SystemClock.uptimeMillis());
@@ -516,7 +647,8 @@ public class MainActivity extends ComponentActivity {
             if (run.token != generation) return;
             runOnUiThread(() -> {
                 if (run.token == generation)
-                    handView.showTracking(result, capturedNs, uprightWidth, uprightHeight);
+                    // Normalized landmarks refer to the entire source, even when inference is downscaled.
+                    handView.showTracking(result, capturedNs, geometry.sourceWidth, geometry.sourceHeight);
             });
             inferenceWindow.add((after - before) / 1e6);
             preparationSum += (preparedNs - capturedNs) / 1e6;
@@ -558,6 +690,17 @@ public class MainActivity extends ComponentActivity {
                 .put("display_refresh_hz", getWindowManager().getDefaultDisplay().getRefreshRate())
                 .put("process_pss_kib", android.os.Debug.getPss());
         JSONObject render = run.renderProbe == null ? new JSONObject().put("enabled", false) : run.renderProbe.snapshot(seconds);
+        JSONObject videoGpu = run.gpuView == null ? new JSONObject().put("enabled", false) : run.gpuView.snapshot(seconds);
+        JSONObject preparation;
+        synchronized (run.preparationLock) {
+            preparation = new JSONObject().put("video_frames", run.preparedFrames).put("tracking_inputs", run.inputCopies)
+                    .put("scope", run.gpuVideo ? "analysis_stream_only" : "full_video_stream")
+                    .put("prepared_frames", run.preparedFrames)
+                    .put("conversion_rotation_mean_ms", run.preparedFrames == 0 ? JSONObject.NULL : run.conversionMs / run.preparedFrames)
+                    .put("tracking_resize_copy_mean_ms", run.inputCopies == 0 ? JSONObject.NULL : run.inputMs / run.inputCopies);
+            run.preparedFrames = run.inputCopies = 0;
+            run.conversionMs = run.inputMs = 0;
+        }
         JSONObject row = new JSONObject().put("elapsed_s", (end - sessionStartNs)/1e9)
                 .put("window_s", (end-windowStartNs)/1e9).put("analyzed_frames", count)
                 .put("analysis_fps", fps).put("inference_mean_ms", count == 0 ? JSONObject.NULL : sum/count)
@@ -565,6 +708,19 @@ public class MainActivity extends ComponentActivity {
                 .put("preparation_mean_ms", count == 0 ? JSONObject.NULL : preparationSum/count)
                 .put("processing_mean_ms", count == 0 ? JSONObject.NULL : processingSum/count)
                 .put("frames_with_hands", framesWithHands).put("analysis_width", width).put("analysis_height", height)
+                .put("camera_width", width).put("camera_height", height)
+                .put("video_requested_width", run.videoSize.getWidth()).put("video_requested_height", run.videoSize.getHeight())
+                .put("analysis_stream_bound", !run.gpuVideo || run.tracking)
+                .put("camera_counter_source", "image_analysis_callbacks")
+                .put("preview_counter_source", run.gpuVideo ? "unique_texture_egl_submissions" : "unique_bitmap_on_draw")
+                .put("video_gpu", videoGpu)
+                .put("tracking_input_width", run.tracking ? run.trackingWidth : JSONObject.NULL)
+                .put("tracking_input_height", run.tracking ? run.trackingHeight : JSONObject.NULL)
+                .put("analysis_upright_crop_width", run.tracking ? run.trackingSourceWidth : JSONObject.NULL)
+                .put("analysis_upright_crop_height", run.tracking ? run.trackingSourceHeight : JSONObject.NULL)
+                .put("tracking_max_edge", run.trackingMaxEdge)
+                .put("camera_image_timestamp_ns", run.imageTimestampNs)
+                .put("camera_metadata", run.cameraTelemetry.snapshot()).put("capture_preparation", preparation)
                 .put("frames_with_two_hands", framesWithTwoHands).put("detected_hands_mean", count == 0 ? JSONObject.NULL : (double) detectedHandsSum/count)
                 .put("image_rotation_degrees", rotationDegrees)
                 .put("camera_delivered_frames", cameraFrames).put("camera_delivered_fps", cameraFrames / seconds)
@@ -582,8 +738,9 @@ public class MainActivity extends ComponentActivity {
         run.journal.append(new JSONObject().put("type", "sample").put("data", row));
         String renderStatus = run.renderProbe == null ? "выкл." : render.isNull("error")
                 ? String.format(Locale.US, "%.1f кадр/с", render.optDouble("render_callback_fps")) : "ОШИБКА: " + render.optString("error");
-        String text = String.format(Locale.US, "Видео: %.1f · трекинг: %.1f кадров/с\n%d × %d · модель %.1f мс · XR: %s\nCPU процесса: %.0f%% ядра · PSS: %.0f МиБ\nБатарея: %s °C · thermal: %s\n%s",
-                previewFrames/seconds, fps, width, height, sum/denominator, renderStatus,
+        String text = String.format(Locale.US, "Видео: %.1f · трекинг: %.1f кадров/с\nВидео %s · анализ %d × %d · вход рук %s\nМодель %.1f мс · XR: %s\nCPU процесса: %.0f%% ядра · PSS: %.0f МиБ\nБатарея: %s °C · thermal: %s\n%s",
+                previewFrames/seconds, fps, run.gpuVideo ? videoGpu.optInt("buffer_width") + " × " + videoGpu.optInt("buffer_height") : width + " × " + height, width, height,
+                run.tracking ? run.trackingWidth + " × " + run.trackingHeight : "выкл.", sum/denominator, renderStatus,
                 cpuMs/(seconds*10), runtime.optDouble("process_pss_kib")/1024,
                 runtime.opt("battery_temperature_c"), runtime.opt("thermal_status"), run.journal.status());
         runOnUiThread(() -> { if (token == generation) status.setText(text); });
@@ -597,6 +754,8 @@ public class MainActivity extends ComponentActivity {
     private void setControls(boolean editable) {
         delegateChoice.setEnabled(editable);
         resolutionChoice.setEnabled(editable);
+        trackingSizeChoice.setEnabled(editable);
+        if (videoPathChoice != null) videoPathChoice.setEnabled(editable);
         handsChoice.setEnabled(editable);
         modeChoice.setEnabled(editable);
         folderButton.setEnabled(editable);
@@ -611,6 +770,9 @@ public class MainActivity extends ComponentActivity {
         if (analysis != null) analysis.clearAnalyzer();
         if (provider != null) provider.unbindAll();
         if (currentRun != null) {
+            if (currentRun.gpuView != null) {
+                currentRun.gpuView.close(); previewContainer.removeView(currentRun.gpuView);
+            }
             currentRun.trackingQueue.close();
             currentRun.uiFrames.stop();
             if (currentRun.renderProbe != null) {
@@ -621,6 +783,7 @@ public class MainActivity extends ComponentActivity {
         worker.execute(this::closeModel);
         setControls(true);
         handView.clear();
+        if (viewerScreen()) handView.setGpuPreview(false);
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
     }
     private void closeModel() {
@@ -633,17 +796,17 @@ public class MainActivity extends ComponentActivity {
             try { if (journal != null) journal.append(new JSONObject().put("type", "error").put("message", error.toString())); }
             catch (Exception ignored) { }
             stopCapture();
-            status.setText("Ошибка: " + error.getMessage() + "\nПри ошибке GPU проверь запуск на CPU.");
+            status.setText("Ошибка: " + error.getMessage() + "\nДля сравнения выбери вывод Bitmap; при ошибке модели попробуй CPU.");
         });
     }
     private void exportReport() {
         try {
-            JSONObject report = new JSONObject().put("schema", "phonexr-lab-0.3.0")
+            JSONObject report = new JSONObject().put("schema", "phonexr-lab-0.5.0")
                     .put("created_utc", java.time.Instant.now().toString()).put("settings", sessionSettings)
                     .put("device", DeviceReport.collect(this));
             synchronized (samples) { report.put("samples", new JSONArray(samples)); }
-            report.put("benchmark_notes", "Render probe is a synthetic two-viewport translucent GLES fragment workload (4/32 iterations per pixel), not a full XR runtime or representative game. The synthetic probe has no lens warp, head pose, SLAM, physics, textures or game assets. Separate viewer modes duplicate a monocular camera frame and use an experimental radial bitmap mesh; they do not implement calibrated stereo passthrough or head tracking. Viewer profile is recorded in settings and actual viewport size in each sample. render_callback_fps counts callbacks before EGL swap, not physical presentation. cpu_render_submit_mean_ms is CPU API submission time, not GPU execution time. UI intervals are Choreographer callback intervals, not video FPS. CPU percent uses one logical core as 100%; it can exceed 100% and is not remaining GPU capacity. PSS does not guarantee inclusion of all GPU allocations. Compare only same display refresh, orientation, viewport dimensions, lighting, charging and mirroring state. Resource polling adds some measurement overhead.");
-            report.put("measurement_notes", "Preview and tracking run independently. camera_delivered_fps counts callbacks, preview_drawn_fps counts distinct video bitmaps drawn by View.onDraw (not physical display presentation), analysis_fps counts completed inference. Counter windows are approximate across threads. One running inference and one newest pending frame; superseded pending frames are discarded. preparation_mean_ms includes conversion, rotation and the inference copy for selected frames; processing_mean_ms is elapsed time from analyzer callback entry to result readiness including worker scheduling, not comparable to the old serial pipeline. Timings exclude sensor acquisition and screen scanout; not motion-to-photon latency. Overlays expire 250 ms after callback entry of their source frame. Battery temperature is not SoC temperature. Only completed ~1s windows, at most 120, of latest run are included in manual JSON export; the automatic JSONL journal receives all windows. No images or hand coordinates are stored.");
+            report.put("benchmark_notes", "Render probe is a synthetic two-viewport translucent GLES fragment workload (4/32 iterations per pixel), not a full XR runtime or representative game. The synthetic probe has no lens warp, head pose, SLAM, physics, textures or game assets. Separate viewer modes duplicate a monocular camera frame and use an experimental radial mesh (Canvas or GLES); they do not implement calibrated stereo passthrough or head tracking. Viewer profile is recorded in settings and actual viewport size in each sample. render_callback_fps counts callbacks before EGL swap, not physical presentation. cpu_render_submit_mean_ms is CPU API submission time, not GPU execution time. UI intervals are Choreographer callback intervals, not video FPS. CPU percent uses one logical core as 100%; it can exceed 100% and is not remaining GPU capacity. PSS does not guarantee inclusion of all GPU allocations. Compare only same display refresh, orientation, viewport dimensions, lighting, charging and mirroring state. Resource polling adds some measurement overhead.");
+            report.put("measurement_notes", "GPU viewer uses CameraX Preview -> external OES texture -> calibrated EGL meshes, plus a separate small ImageAnalysis stream when tracking is enabled. Both share a ViewPort; crops and rotations are honored. Bitmap comparison uses one full-resolution ImageAnalysis stream and a separate tracking copy. camera_width/height and legacy analysis_width/height describe the ImageAnalysis buffer, not the GPU video buffer; they are zero in GPU camera-only mode, where analysis_stream_bound is false. GPU video size, crop and rotation are in video_gpu; analysis_upright_crop_width/height describe the cropped upright source of tracking, and tracking_input_width/height the actual MediaPipe input, not its internal tensor. capture_preparation.scope distinguishes small analysis conversion from full-video conversion; prepared_frames and legacy video_frames count these conversions, including later discarded inputs. preparation_mean_ms covers analyzed frames only. Camera metadata is the latest CaptureResult, not matched to inference. Camera and texture timestamps are source timestamps, not latency measurements. camera_delivered_fps counts ImageAnalysis callbacks; preview_drawn_fps counts unique EGL submissions in GPU mode or unique Canvas video draws in Bitmap mode. Neither measures physical presentation. video_gpu.cpu_draw_and_swap_mean_ms includes CPU time and waits in updateTexImage/draw/swap, not GPU execution time. Counters have approximate cross-thread windows. One inference runs with at most one newest pending input. processing_mean_ms runs from analyzer entry to result readiness including scheduling; it excludes sensor acquisition and screen scanout, and is not motion-to-photon latency. Landmarks expire 250 ms after source callback entry. Battery temperature is not SoC temperature. Manual export includes up to 120 completed windows; automatic JSONL receives all windows. No images or hand coordinates are stored.");
             pendingExport = report.toString(2);
             export.launch("PhoneXR-report-" + System.currentTimeMillis() + ".json");
         } catch (Exception e) { status.setText("Не удалось подготовить отчёт: " + e.getMessage()); }
