@@ -90,10 +90,25 @@ public final class DeviceReport {
                 Size[] values = map == null ? null : map.getOutputSizes(ImageFormat.YUV_420_888);
                 if (values != null) for (Size size : values) sizes.put(size.toString());
                 camera.put("yuv_sizes", sizes);
+                float[] intrinsics = c.get(CameraCharacteristics.LENS_INTRINSIC_CALIBRATION);
+                android.util.SizeF sensor = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
+                android.graphics.Rect active = c.get(CameraCharacteristics.SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE);
+                camera.put("intrinsics_pre_correction_px", intrinsics == null ? JSONObject.NULL : new JSONArray(intrinsics));
+                if (sensor != null) camera.put("sensor_size_mm", new JSONArray().put(sensor.getWidth()).put(sensor.getHeight()));
+                if (active != null) camera.put("pre_correction_array_px",
+                        new JSONArray().put(active.left).put(active.top).put(active.right).put(active.bottom));
             } catch (Exception e) { camera.put("error", e.toString()); }
             cameras.put(camera);
         }
         out.put("cameras", cameras);
+        // Installed services are a hint only. SDK availability and session creation
+        // must still be checked before using ARCore or its optional Depth mode.
+        try {
+            android.content.pm.PackageInfo info = activity.getPackageManager().getPackageInfo("com.google.ar.core", 0);
+            out.put("ar_services_version", info.versionName);
+        } catch (android.content.pm.PackageManager.NameNotFoundException | SecurityException e) {
+            out.put("ar_services_version", JSONObject.NULL);
+        }
         out.put("arcore_support", "NOT_CHECKED: requires an ARCore availability/session test; hardware specs are insufficient");
         out.put("runtime", runtime(activity));
         return out;

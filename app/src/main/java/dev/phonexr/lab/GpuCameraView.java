@@ -21,6 +21,7 @@ import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
+import java.util.function.BiConsumer;
 
 /** Camera Preview -> external OES texture -> two calibrated meshes. No video Bitmap/readback.
  * Own EGL thread; camera surfaces live until CameraX's release callback, even after UI shutdown.
@@ -41,6 +42,10 @@ public final class GpuCameraView extends TextureView implements TextureView.Surf
     private final Runnable onFrame;
     private final Consumer<Size> onGeometry;
     private final Consumer<Exception> onError;
+    private final boolean diagnostic;
+    private final BiConsumer<Integer, Long> onPhase;
+    private long diagnosticOriginNs, phaseChangedNs;
+    private int diagnosticPhase = -1, phaseMask;
     private final Set<Input> inputs = new HashSet<>(); // GL thread only
     private Input active;
     private EGLDisplay display = EGL14.EGL_NO_DISPLAY;
@@ -59,7 +64,7 @@ public final class GpuCameraView extends TextureView implements TextureView.Surf
     private volatile int bufferWidth, bufferHeight, cropWidth, cropHeight, rotation;
     private volatile int cropLeft, cropTop, cropRight, cropBottom;
     private volatile long lastTextureTimestamp;
-    private long rendered, drawNs;
+    private long rendered, drawNs, received, contextNs, acquireNs, submitNs, swapNs;
 
     private static final class Input {
         final SurfaceRequest request;
@@ -67,7 +72,7 @@ public final class GpuCameraView extends TextureView implements TextureView.Surf
         final Surface surface;
         final int textureId;
         SurfaceRequest.TransformationInfo transform;
-        long lastDrawn = Long.MIN_VALUE;
+        long lastAcquired = Long.MIN_VALUE;
         int announcedWidth, announcedHeight;
         Input(SurfaceRequest request, int textureId) {
             this.request=request; this.textureId=textureId;
@@ -80,10 +85,12 @@ public final class GpuCameraView extends TextureView implements TextureView.Surf
     }
 
     public GpuCameraView(Context context, ViewerGeometry.Profile profile, int sensorOrientation,
-                         Runnable onFrame, Consumer<Size> onGeometry, Consumer<Exception> onError) {
+                         Runnable onFrame, Consumer<Size> onGeometry, Consumer<Exception> onError,
+                         boolean diagnostic, BiConsumer<Integer, Long> onPhase) {
         super(context);
         this.profile=profile; this.sensorOrientation=sensorOrientation;
         this.onFrame=onFrame; this.onGeometry=onGeometry; this.onError=onError;
+        this.diagnostic=diagnostic; this.onPhase=onPhase;
         thread.start(); handler=new Handler(thread.getLooper());
         executor=command -> handler.post(command);
         setOpaque(true);
@@ -172,12 +179,32 @@ public final class GpuCameraView extends TextureView implements TextureView.Surf
     }
 
     private void draw(Input input) {
+        long begin=SystemClock.elapsedRealtimeNanos();
         makeCurrent(window==EGL14.EGL_NO_SURFACE?pbuffer:window);
         long start=SystemClock.elapsedRealtimeNanos();
         input.texture.updateTexImage();
+        long acquiredAt=SystemClock.elapsedRealtimeNanos();
         if (window==EGL14.EGL_NO_SURFACE || input.transform==null || outputWidth<2 || outputHeight<1) return;
         long timestamp=input.texture.getTimestamp();
-        if (timestamp==input.lastDrawn) return;
+        if (timestamp==input.lastAcquired) return;
+        input.lastAcquired=timestamp;
+        int changedPhase=-1;
+        boolean drawEnabled=true;
+        synchronized (this) {
+            received++; contextNs+=start-begin; acquireNs+=acquiredAt-start; lastTextureTimestamp=timestamp;
+            if (diagnostic) {
+                if (diagnosticOriginNs==0) diagnosticOriginNs=acquiredAt;
+                int next=RenderDiagnostic.phase(acquiredAt-diagnosticOriginNs);
+                if (next!=diagnosticPhase) {
+                    diagnosticPhase=next; phaseChangedNs=acquiredAt; changedPhase=next;
+                }
+                phaseMask|=1<<diagnosticPhase;
+                drawEnabled=RenderDiagnostic.draws(diagnosticPhase);
+            }
+        }
+        if (changedPhase>=0) onPhase.accept(changedPhase, acquiredAt);
+        // Continue draining Preview with the same camera streams and model. No draw or EGL swap.
+        if (!drawEnabled) return;
         input.texture.getTransformMatrix(textureMatrix);
         if (geometryDirty) rebuild(input);
         GLES20.glViewport(0,0,outputWidth,outputHeight);
@@ -198,9 +225,13 @@ public final class GpuCameraView extends TextureView implements TextureView.Surf
         }
         GLES20.glDisable(GLES20.GL_SCISSOR_TEST);
         require(GLES20.glGetError()==GLES20.GL_NO_ERROR,"video GL draw");
+        long submittedAt=SystemClock.elapsedRealtimeNanos();
         require(EGL14.eglSwapBuffers(display,window),"eglSwapBuffers");
-        input.lastDrawn=timestamp; lastTextureTimestamp=timestamp;
-        synchronized (this) { rendered++; drawNs+=SystemClock.elapsedRealtimeNanos()-start; }
+        long swappedAt=SystemClock.elapsedRealtimeNanos();
+        synchronized (this) {
+            rendered++; drawNs+=swappedAt-begin;
+            submitNs+=submittedAt-acquiredAt; swapNs+=swappedAt-submittedAt;
+        }
         if (input.announcedWidth!=cropWidth || input.announcedHeight!=cropHeight) {
             input.announcedWidth=cropWidth; input.announcedHeight=cropHeight;
             Size size=new Size(cropWidth,cropHeight); post(() -> { if (!closed.get()) onGeometry.accept(size); });
@@ -309,8 +340,18 @@ public final class GpuCameraView extends TextureView implements TextureView.Surf
                 .put("raw_crop_right",cropRight).put("raw_crop_bottom",cropBottom)
                 .put("rotation_degrees",rotation).put("texture_timestamp_ns",lastTextureTimestamp)
                 .put("submitted_frames",rendered).put("submitted_fps",rendered/seconds)
+                .put("received_texture_frames",received).put("received_texture_fps",received/seconds)
+                .put("cpu_make_current_mean_ms",received==0?JSONObject.NULL:contextNs/1e6/received)
+                .put("cpu_acquire_mean_ms",received==0?JSONObject.NULL:acquireNs/1e6/received)
+                .put("cpu_submit_mean_ms",rendered==0?JSONObject.NULL:submitNs/1e6/rendered)
+                .put("cpu_swap_mean_ms",rendered==0?JSONObject.NULL:swapNs/1e6/rendered)
+                .put("diagnostic_enabled",diagnostic)
+                .put("diagnostic_phase",RenderDiagnostic.name(diagnosticPhase))
+                .put("diagnostic_phase_mask",phaseMask)
+                .put("diagnostic_origin_elapsed_realtime_ns",diagnosticOriginNs)
+                .put("diagnostic_phase_changed_elapsed_realtime_ns",phaseChangedNs)
                 .put("cpu_draw_and_swap_mean_ms",rendered==0?JSONObject.NULL:drawNs/1e6/rendered)
                 .put("error",error==null?JSONObject.NULL:error);
-        rendered=drawNs=0; return o;
+        rendered=drawNs=received=contextNs=acquireNs=submitNs=swapNs=0; phaseMask=0; return o;
     }
 }

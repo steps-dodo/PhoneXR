@@ -89,6 +89,9 @@ public class MainActivity extends ComponentActivity {
         final boolean tracking;
         final int trackingMaxEdge;
         final boolean gpuVideo;
+        final boolean diagnostic;
+        TextView diagnosticLabel;
+        Runnable diagnosticTimeout;
         final Size videoSize;
         GpuCameraView gpuView;
         final AtomicBoolean reportingPending = new AtomicBoolean();
@@ -101,9 +104,11 @@ public class MainActivity extends ComponentActivity {
         final FrameMonitor uiFrames = new FrameMonitor();
         RenderProbeView renderProbe;
         SessionJournal journal;
-        CaptureRun(int token, boolean tracking, int trackingMaxEdge, boolean gpuVideo, Size videoSize) {
+        SheetPipeline sheet;
+        CaptureRun(int token, boolean tracking, int trackingMaxEdge, boolean gpuVideo, Size videoSize, boolean diagnostic) {
             this.token = token; this.tracking = tracking; this.trackingMaxEdge = trackingMaxEdge;
             this.gpuVideo = gpuVideo; this.videoSize = videoSize;
+            this.diagnostic = diagnostic;
         }
     }
     private static final class TrackingInput {
@@ -146,6 +151,7 @@ public class MainActivity extends ComponentActivity {
     private HandLandmarker landmarker; // Created, called and closed only on worker (also required for GPU).
     private HandView handView;
     private FrameLayout previewContainer;
+    private Button profileButton;
     private Spinner delegateChoice, resolutionChoice, trackingSizeChoice, handsChoice, modeChoice;
     private Spinner videoPathChoice;
     private Button startButton;
@@ -182,7 +188,7 @@ public class MainActivity extends ComponentActivity {
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(12, 12, 12, 12);
         TextView title = new TextView(this);
-        title.setText("PhoneXR Lab 0.5.0 · стенд производительности");
+        title.setText("PhoneXR Lab 0.8.1 · стенд производительности");
         title.setTextSize(20);
         root.addView(title);
         LinearLayout options = new LinearLayout(this);
@@ -219,10 +225,24 @@ public class MainActivity extends ComponentActivity {
         folderButton.setOnClickListener(v -> folderPicker.launch(journalDirectory));
         root.addView(folderButton);
         if (viewerScreen()) {
-            videoPathChoice = spinner(new String[]{"Вывод видео: GPU (новый)", "Вывод видео: Bitmap (сравнение с 0.4)"});
+            videoPathChoice = spinner(new String[]{"Вывод видео: GPU (новый)", "Вывод видео: Bitmap (сравнение с 0.4)",
+                    "Тест вывода GPU: 90 с, вне шлема"});
             root.addView(videoPathChoice);
+            profileButton = new Button(this);
+            profileButton.setText("Профиль Xiaomi 15T · куб / лист");
+            profileButton.setOnClickListener(v -> {
+                delegateChoice.setSelection(1);
+                resolutionChoice.setSelection(1);
+                trackingSizeChoice.setSelection(0);
+                handsChoice.setSelection(0);
+                videoPathChoice.setSelection(1);
+                if (modeChoice.getSelectedItemPosition() < 5) modeChoice.setSelection(4);
+                status.setText("GPU рук · 1280 × 960 · вход 640 · 2 руки · Bitmap. Оптика сохранена.");
+            });
+            root.addView(profileButton);
             modeChoice.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item,
-                    new String[]{"VR BOX: камера", "VR BOX: камера + руки"}));
+                    new String[]{"VR BOX: камера", "VR BOX: камера + руки", "Сцена: кнопка и блок", "Стерео · куб и поворот", "Пространство · куб и глубина", "Лист A · контроль 0.8.0",
+                            "Лист B · поиск каждый кадр", "Лист C · сопровождение краёв"}));
             modeChoice.setSelection(0);
             calibrationButton = new Button(this);
             calibrationButton.setText("Настройка VR BOX");
@@ -247,7 +267,7 @@ public class MainActivity extends ComponentActivity {
         status.setGravity(Gravity.CENTER_VERTICAL);
         root.addView(status);
         if (viewerScreen()) {
-            title.setText("PhoneXR 0.5.0 · VR BOX");
+            title.setText("PhoneXR 0.8.1 · VR BOX");
             status.setMinLines(2);
             status.setText("Сначала проверь сетку. Касание или громкость −: выход. Один кадр для двух глаз; без трекинга головы.");
             // Scroll controls in landscape without consuming the entire video area.
@@ -291,7 +311,9 @@ public class MainActivity extends ComponentActivity {
         return spinner;
     }
 
-    static boolean trackingMode(int mode) { return mode == 1 || mode == 3 || mode == 4 || mode == 6; }
+    static boolean trackingMode(int mode) { return mode == 1 || mode == 3 || mode == 4 || mode == 6 || mode == 7 || mode == 8 || mode == 9 || sheetMode(mode); }
+
+    static boolean sheetMode(int mode) { return mode >= SheetPipeline.BASELINE && mode <= SheetPipeline.TRACK; }
 
     private void loadViewerProfile() {
         android.content.SharedPreferences prefs = getSharedPreferences("viewer_profile", MODE_PRIVATE);
@@ -397,13 +419,23 @@ public class MainActivity extends ComponentActivity {
         final boolean gpu = delegateChoice.getSelectedItemPosition() == 1;
         final Size size = VIDEO_SIZES[resolutionChoice.getSelectedItemPosition()];
         final int trackingMaxEdge = new int[]{640, 0, 480}[trackingSizeChoice.getSelectedItemPosition()];
-        final boolean gpuVideo = viewerScreen() && videoPathChoice.getSelectedItemPosition() == 0;
+        final boolean gpuVideo = viewerScreen() && videoPathChoice.getSelectedItemPosition() != 1;
+        final boolean diagnostic = viewerScreen() && videoPathChoice.getSelectedItemPosition() == 2;
         final int hands = handsChoice.getSelectedItemPosition() == 0 ? 2 : 1;
         final int mode = viewerScreen() ? modeChoice.getSelectedItemPosition() + 5 : modeChoice.getSelectedItemPosition();
+        if (diagnostic && mode != 6) {
+            status.setText("Для теста 90 с выбери «VR BOX: камера + руки». Телефон оставь на подставке вне шлема.");
+            return;
+        }
+        if (mode > SheetPipeline.BASELINE && gpuVideo) {
+            status.setText("Для синхронизации листа с видео выбери Bitmap или нажми «Профиль Xiaomi 15T».");
+            return;
+        }
         sessionSettings = (gpu ? "GPU" : "CPU") + "; requested=" + size + "; max_hands=" + hands
                 + "; tracking_max_edge=" + trackingMaxEdge + "; video_pipeline="
                 + (gpuVideo ? "preview_oes_separate_analysis" : "shared_capture_full_frame_resize")
-                + "; mode=" + new String[]{"camera_only", "tracking", "camera_xr_light", "tracking_xr_light", "tracking_xr_heavy", "viewer_camera", "viewer_tracking"}[mode];
+                + "; mode=" + new String[]{"camera_only", "tracking", "camera_xr_light", "tracking_xr_light", "tracking_xr_heavy", "viewer_camera", "viewer_tracking", "viewer_pinch_scene", "viewer_stereo_cube", "viewer_spatial_cube", "viewer_paper_plane", "viewer_paper_full", "viewer_paper_edges"}[mode];
+        sessionSettings += "; render_diagnostic=" + (diagnostic ? "on_pause_on_30s" : "off");
         if (viewerScreen()) sessionSettings += String.format(Locale.US,
                 "; viewer_zoom=%.3f; center_separation_fraction=%.3f; vertical_fraction=%.3f; radial=%.3f; grid=%s; optics=experimental_not_cardboard_profile",
                 viewerProfile.zoom, viewerProfile.separation, viewerProfile.vertical, viewerProfile.radial, viewerProfile.grid);
@@ -421,6 +453,8 @@ public class MainActivity extends ComponentActivity {
         }));
         synchronized (samples) { samples.clear(); }
         running = true;
+        handView.setSceneJournal(mode >= 7 && mode <= 9 ? journal : null, mode == 8 || mode == 9, mode == 9);
+        handView.setSheetMode(sheetMode(mode));
         if (viewerScreen()) setViewerFullscreen(true);
         setControls(false);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -443,15 +477,16 @@ public class MainActivity extends ComponentActivity {
                 preparationSum = processingSum = queueWaitSum = 0;
                 lastTimestamp = 0;
                 sessionStartNs = windowStartNs = 0;
-                runOnUiThread(() -> { if (token == generation) bindCamera(token, size, mode, trackingMaxEdge, gpuVideo); });
+                runOnUiThread(() -> { if (token == generation) bindCamera(token, size, mode, trackingMaxEdge, gpuVideo, diagnostic); });
             } catch (Exception e) { fail(token, e); }
         });
     }
 
     @SuppressWarnings("deprecation")
     @androidx.annotation.OptIn(markerClass = ExperimentalCamera2Interop.class)
-    private void bindCamera(int token, Size size, int mode, int trackingMaxEdge, boolean gpuVideo) {
-        final CaptureRun run = new CaptureRun(token, trackingMode(mode), trackingMaxEdge, gpuVideo, size);
+    private void bindCamera(int token, Size size, int mode, int trackingMaxEdge, boolean gpuVideo, boolean diagnostic) {
+        final CaptureRun run = new CaptureRun(token, trackingMode(mode), trackingMaxEdge, gpuVideo, size, diagnostic);
+        if (sheetMode(mode)) run.sheet = new SheetPipeline(mode);
         run.trackingQueue = new LatestFrameQueue<>(worker,
                 frame -> track(run, frame.bitmap, frame.capturedNs, frame.preparedNs,
                         frame.width, frame.height, frame.rotation, frame.geometry), TrackingInput::dispose);
@@ -521,8 +556,25 @@ public class MainActivity extends ComponentActivity {
             }
         }, geometry -> {
             if (run.token == generation) handView.setGpuGeometry(geometry.getWidth(), geometry.getHeight());
-        }, failure -> fail(run.token, failure));
+        }, failure -> fail(run.token, failure), run.diagnostic,
+                (phase, atNs) -> diagnosticPhase(run, phase, atNs));
         previewContainer.addView(run.gpuView, 0, new FrameLayout.LayoutParams(-1, -1));
+        if (run.diagnostic) {
+            run.diagnosticLabel = new TextView(this);
+            run.diagnosticLabel.setTextColor(android.graphics.Color.WHITE);
+            run.diagnosticLabel.setBackgroundColor(0xCC202020);
+            run.diagnosticLabel.setPadding(12, 6, 12, 6);
+            run.diagnosticLabel.setText("Тест 90 с · вне шлема · ожидаем видео. Держи две руки перед камерой.");
+            previewContainer.addView(run.diagnosticLabel, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
+            // Also stop if Preview fails to start or stalls and stops issuing phase callbacks.
+            run.diagnosticTimeout = () -> {
+                if (run.token == generation) {
+                    stopCapture("diagnostic_timeout");
+                    status.setText("Тест остановлен по тайм-ауту. Сохрани журнал: запуск или поток видео прервался.");
+                }
+            };
+            previewContainer.postDelayed(run.diagnosticTimeout, 110_000);
+        }
         Preview.Builder builder = new Preview.Builder().setTargetRotation(targetRotation)
                 .setResolutionSelector(resolution(run.videoSize, ResolutionStrategy.FALLBACK_RULE_NONE));
         new Camera2Interop.Extender<>(builder).setSessionCaptureCallback(run.cameraTelemetry);
@@ -548,6 +600,30 @@ public class MainActivity extends ComponentActivity {
         status.setText("GPU-видео запущено. Проверь ориентацию и совпадение точек с руками.");
     }
 
+    private void diagnosticPhase(CaptureRun run, int phase, long atNs) {
+        if (run.token != generation) return;
+        try {
+            run.journal.append(new JSONObject().put("type", "render_diagnostic_phase")
+                    .put("phase", RenderDiagnostic.name(phase)).put("phase_index", phase)
+                    .put("at_elapsed_realtime_ns", atNs).put("video_draw_enabled", RenderDiagnostic.draws(phase)));
+        } catch (Exception error) { fail(run.token, error); return; }
+        runOnUiThread(() -> {
+            if (run.token != generation) return;
+            if (phase == 0 && run.diagnosticTimeout != null) {
+                previewContainer.removeCallbacks(run.diagnosticTimeout);
+                previewContainer.postDelayed(run.diagnosticTimeout, 95_000);
+            }
+            if (phase == 3) {
+                stopCapture("diagnostic_complete");
+                status.setText("Тест 90 с завершён. Все три этапа записаны в один JSONL. Дождись сохранения файла.");
+                return;
+            }
+            if (run.diagnosticLabel != null) run.diagnosticLabel.setText(phase == 1
+                    ? "2/3 · 30 с: видео заморожено, распознавание продолжается. Держи руки на месте."
+                    : (phase == 0 ? "1/3" : "3/3") + " · 30 с: видео работает. Держи две руки перед камерой.");
+        });
+    }
+
     private static ResolutionSelector resolution(Size size, int fallback) {
         return new ResolutionSelector.Builder()
                 .setAspectRatioStrategy(size.getWidth() * 3 == size.getHeight() * 4
@@ -563,6 +639,8 @@ public class MainActivity extends ComponentActivity {
             long start = SystemClock.elapsedRealtimeNanos();
             if (run.startNs == 0) { run.startNs = start; run.nextCameraReportNs = start + 1_000_000_000L; }
             run.cameraFrames.incrementAndGet();
+            if (run.sheet != null) run.sheet.metrics.camera(start);
+            SheetDetector.Quad currentSheet = null;
             int rawWidth = image.getWidth(), rawHeight = image.getHeight();
             int rotation = image.getImageInfo().getRotationDegrees();
             run.imageTimestampNs = image.getImageInfo().getTimestamp();
@@ -589,8 +667,18 @@ public class MainActivity extends ComponentActivity {
                     if (raw == upright) raw = null;
                     upright = null; // Only the tracker owns this bitmap; video uses its own GPU stream.
                 }
+                long resizedNs = SystemClock.elapsedRealtimeNanos();
+                inputPreparationMs = (resizedNs - convertedNs) / 1e6;
+                // B/C use this exact frame, before the tracker may recycle its input.
+                if (run.sheet != null && run.sheet.mode != SheetPipeline.BASELINE) {
+                    try {
+                        currentSheet = run.sheet.process(input, start);
+                    } catch (RuntimeException e) {
+                        input.recycle();
+                        throw e;
+                    }
+                }
                 long preparedNs = SystemClock.elapsedRealtimeNanos();
-                inputPreparationMs = (preparedNs - convertedNs) / 1e6;
                 inputPrepared = true;
                 run.trackingQueue.offer(new TrackingInput(input, start,
                         preparedNs, rawWidth, rawHeight, rotation, geometry));
@@ -602,13 +690,19 @@ public class MainActivity extends ComponentActivity {
             }
             if (!run.gpuVideo && run.token == generation && run.previewPending.compareAndSet(false, true)) {
                 final Bitmap display = upright;
+                final SheetDetector.Quad pairedSheet = currentSheet;
                 if (raw == upright) raw = null;
                 upright = null; // UI now owns this bitmap.
                 runOnUiThread(() -> {
                     try {
-                        if (run.token == generation)
+                        if (run.token != generation) {
+                            display.recycle();
+                        } else if (run.sheet != null) {
+                            handView.showPaperFrame(display, run.previewFrames::incrementAndGet,
+                                    run.sheet, pairedSheet, start);
+                        } else {
                             handView.showFrame(display, run.previewFrames::incrementAndGet);
-                        else display.recycle();
+                        }
                     } finally { run.previewPending.set(false); }
                 });
             }
@@ -638,6 +732,14 @@ public class MainActivity extends ComponentActivity {
             if (sessionStartNs == 0) sessionStartNs = windowStartNs = run.startNs;
             run.trackingWidth = input.getWidth(); run.trackingHeight = input.getHeight();
             run.trackingSourceWidth = geometry.sourceWidth; run.trackingSourceHeight = geometry.sourceHeight;
+            long ready = SystemClock.elapsedRealtimeNanos();
+            if (run.sheet != null && run.sheet.baselineDue(capturedNs)) {
+                SheetDetector.Quad quad = run.sheet.process(input, capturedNs);
+                runOnUiThread(() -> {
+                    if (run.token == generation)
+                        handView.showSheet(quad, capturedNs, geometry.sourceWidth, geometry.sourceHeight);
+                });
+            }
             mp = new BitmapImageBuilder(input).build();
             long before = SystemClock.elapsedRealtimeNanos();
             long timestamp = Math.max(lastTimestamp + 1, SystemClock.uptimeMillis());
@@ -645,6 +747,7 @@ public class MainActivity extends ComponentActivity {
             HandLandmarkerResult result = landmarker.detectForVideo(mp, timestamp);
             long after = SystemClock.elapsedRealtimeNanos();
             if (run.token != generation) return;
+            if (run.sheet != null) run.sheet.metrics.hands(after);
             runOnUiThread(() -> {
                 if (run.token == generation)
                     // Normalized landmarks refer to the entire source, even when inference is downscaled.
@@ -652,7 +755,7 @@ public class MainActivity extends ComponentActivity {
             });
             inferenceWindow.add((after - before) / 1e6);
             preparationSum += (preparedNs - capturedNs) / 1e6;
-            queueWaitSum += (before - preparedNs) / 1e6;
+            queueWaitSum += ((run.sheet == null ? before : ready) - preparedNs) / 1e6;
             processingSum += (after - capturedNs) / 1e6;
             int detectedHands = result.landmarks().size();
             detectedHandsSum += detectedHands;
@@ -691,6 +794,18 @@ public class MainActivity extends ComponentActivity {
                 .put("process_pss_kib", android.os.Debug.getPss());
         JSONObject render = run.renderProbe == null ? new JSONObject().put("enabled", false) : run.renderProbe.snapshot(seconds);
         JSONObject videoGpu = run.gpuView == null ? new JSONObject().put("enabled", false) : run.gpuView.snapshot(seconds);
+        JSONObject diagnostic = new JSONObject().put("enabled", run.diagnostic);
+        if (run.diagnostic) {
+            long origin = videoGpu.optLong("diagnostic_origin_elapsed_realtime_ns");
+            int stable = origin == 0 ? -1 : RenderDiagnostic.stablePhase(windowStartNs - origin, end - origin);
+            boolean eligible = stable >= 0 && videoGpu.optInt("diagnostic_phase_mask") == (1 << stable)
+                    && windowStartNs >= videoGpu.optLong("diagnostic_phase_changed_elapsed_realtime_ns") + 2_000_000_000L;
+            diagnostic.put("phase", videoGpu.optString("diagnostic_phase", "waiting"))
+                    .put("comparison_eligible", eligible)
+                    .put("stable_phase", eligible ? RenderDiagnostic.name(stable) : JSONObject.NULL)
+                    .put("window_start_s", origin == 0 ? JSONObject.NULL : (windowStartNs-origin)/1e9)
+                    .put("window_end_s", origin == 0 ? JSONObject.NULL : (end-origin)/1e9);
+        }
         JSONObject preparation;
         synchronized (run.preparationLock) {
             preparation = new JSONObject().put("video_frames", run.preparedFrames).put("tracking_inputs", run.inputCopies)
@@ -714,6 +829,7 @@ public class MainActivity extends ComponentActivity {
                 .put("camera_counter_source", "image_analysis_callbacks")
                 .put("preview_counter_source", run.gpuVideo ? "unique_texture_egl_submissions" : "unique_bitmap_on_draw")
                 .put("video_gpu", videoGpu)
+                .put("render_diagnostic", diagnostic)
                 .put("tracking_input_width", run.tracking ? run.trackingWidth : JSONObject.NULL)
                 .put("tracking_input_height", run.tracking ? run.trackingHeight : JSONObject.NULL)
                 .put("analysis_upright_crop_width", run.tracking ? run.trackingSourceWidth : JSONObject.NULL)
@@ -730,6 +846,7 @@ public class MainActivity extends ComponentActivity {
                 .put("ui", run.uiFrames.snapshot()).put("render_probe", render)
                 .put("viewer", handView.viewerSnapshot())
                 .put("runtime", runtime);
+        if (run.sheet != null) run.sheet.metrics.appendTo(row);
         synchronized (samples) {
             if (token != generation) return;
             if (samples.size() == 120) samples.remove(0);
@@ -760,16 +877,21 @@ public class MainActivity extends ComponentActivity {
         modeChoice.setEnabled(editable);
         folderButton.setEnabled(editable);
         if (calibrationButton != null) calibrationButton.setEnabled(editable);
+        if (profileButton != null) profileButton.setEnabled(editable);
         startButton.setText(editable ? "Старт" : "Стоп");
     }
-    private void stopCapture() {
+    private void stopCapture() { stopCapture("stop_or_background"); }
+
+    private void stopCapture(String reason) {
         generation++;
         running = false;
         if (viewerScreen()) setViewerFullscreen(false);
-        if (journal != null) journal.close("stop_or_background");
+        if (journal != null) journal.close(reason);
         if (analysis != null) analysis.clearAnalyzer();
         if (provider != null) provider.unbindAll();
         if (currentRun != null) {
+            if (currentRun.diagnosticTimeout != null) previewContainer.removeCallbacks(currentRun.diagnosticTimeout);
+            if (currentRun.diagnosticLabel != null) previewContainer.removeView(currentRun.diagnosticLabel);
             if (currentRun.gpuView != null) {
                 currentRun.gpuView.close(); previewContainer.removeView(currentRun.gpuView);
             }
@@ -782,6 +904,8 @@ public class MainActivity extends ComponentActivity {
         }
         worker.execute(this::closeModel);
         setControls(true);
+        handView.setSheetMode(false);
+        handView.setSceneJournal(null, false, false);
         handView.clear();
         if (viewerScreen()) handView.setGpuPreview(false);
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -801,10 +925,11 @@ public class MainActivity extends ComponentActivity {
     }
     private void exportReport() {
         try {
-            JSONObject report = new JSONObject().put("schema", "phonexr-lab-0.5.0")
+            JSONObject report = new JSONObject().put("schema", "phonexr-lab-0.5.1")
                     .put("created_utc", java.time.Instant.now().toString()).put("settings", sessionSettings)
                     .put("device", DeviceReport.collect(this));
             synchronized (samples) { report.put("samples", new JSONArray(samples)); }
+            report.put("render_diagnostic_notes", "Optional 90 s on/pause/on test: Preview and ImageAnalysis stay bound; textures are still acquired and tracking/hand overlay continue during pause, but video GL draw and swap are skipped. Frames received and submitted are counted separately. render_diagnostic.comparison_eligible excludes initial 10 s, first 2 s after phase switches and mixed windows. Check phase events/session end in the automatic JSONL for actual completion. CPU stage timers include waits, not GPU execution time. From 0.5.1 cpu_draw_and_swap_mean_ms also includes makeCurrent; cpu_acquire_mean_ms and cpu_make_current_mean_ms cover received unique textures, submit/swap means cover submitted frames only.");
             report.put("benchmark_notes", "Render probe is a synthetic two-viewport translucent GLES fragment workload (4/32 iterations per pixel), not a full XR runtime or representative game. The synthetic probe has no lens warp, head pose, SLAM, physics, textures or game assets. Separate viewer modes duplicate a monocular camera frame and use an experimental radial mesh (Canvas or GLES); they do not implement calibrated stereo passthrough or head tracking. Viewer profile is recorded in settings and actual viewport size in each sample. render_callback_fps counts callbacks before EGL swap, not physical presentation. cpu_render_submit_mean_ms is CPU API submission time, not GPU execution time. UI intervals are Choreographer callback intervals, not video FPS. CPU percent uses one logical core as 100%; it can exceed 100% and is not remaining GPU capacity. PSS does not guarantee inclusion of all GPU allocations. Compare only same display refresh, orientation, viewport dimensions, lighting, charging and mirroring state. Resource polling adds some measurement overhead.");
             report.put("measurement_notes", "GPU viewer uses CameraX Preview -> external OES texture -> calibrated EGL meshes, plus a separate small ImageAnalysis stream when tracking is enabled. Both share a ViewPort; crops and rotations are honored. Bitmap comparison uses one full-resolution ImageAnalysis stream and a separate tracking copy. camera_width/height and legacy analysis_width/height describe the ImageAnalysis buffer, not the GPU video buffer; they are zero in GPU camera-only mode, where analysis_stream_bound is false. GPU video size, crop and rotation are in video_gpu; analysis_upright_crop_width/height describe the cropped upright source of tracking, and tracking_input_width/height the actual MediaPipe input, not its internal tensor. capture_preparation.scope distinguishes small analysis conversion from full-video conversion; prepared_frames and legacy video_frames count these conversions, including later discarded inputs. preparation_mean_ms covers analyzed frames only. Camera metadata is the latest CaptureResult, not matched to inference. Camera and texture timestamps are source timestamps, not latency measurements. camera_delivered_fps counts ImageAnalysis callbacks; preview_drawn_fps counts unique EGL submissions in GPU mode or unique Canvas video draws in Bitmap mode. Neither measures physical presentation. video_gpu.cpu_draw_and_swap_mean_ms includes CPU time and waits in updateTexImage/draw/swap, not GPU execution time. Counters have approximate cross-thread windows. One inference runs with at most one newest pending input. processing_mean_ms runs from analyzer entry to result readiness including scheduling; it excludes sensor acquisition and screen scanout, and is not motion-to-photon latency. Landmarks expire 250 ms after source callback entry. Battery temperature is not SoC temperature. Manual export includes up to 120 completed windows; automatic JSONL receives all windows. No images or hand coordinates are stored.");
             pendingExport = report.toString(2);
